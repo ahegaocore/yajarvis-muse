@@ -11,13 +11,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-const RUSSIAN_URL: &str = "https://codeload.github.com/RHVoice/Russian/tar.gz/refs/heads/master";
-const IRINA_URL: &str = "https://codeload.github.com/RHVoice/irina-rus/tar.gz/refs/heads/master";
+const RUSSIAN_URL: &str = "https://codeload.github.com/RHVoice/Russian/tar.gz/refs/heads/main";
+const IRINA_URL: &str = "https://codeload.github.com/RHVoice/irina-rus/tar.gz/refs/heads/main";
 
 pub struct RhVoice {
     data_dir: PathBuf,
     inner: Mutex<Option<Helper>>,
+    /// Последняя неудача скачивания: не спамим и не ломаем разговор
+    /// повторными попытками на каждой фразе.
+    download_failed_at: Mutex<Option<Instant>>,
 }
 
 struct Helper {
@@ -29,7 +33,7 @@ struct Helper {
 
 impl RhVoice {
     pub fn new(data_dir: PathBuf) -> Self {
-        RhVoice { data_dir, inner: Mutex::new(None) }
+        RhVoice { data_dir, inner: Mutex::new(None), download_failed_at: Mutex::new(None) }
     }
 
     fn voice_data(&self) -> PathBuf {
@@ -46,17 +50,34 @@ impl RhVoice {
         if self.data_ready() {
             return Ok(());
         }
+        {
+            let failed = *self.download_failed_at.lock().unwrap();
+            if let Some(at) = failed {
+                if at.elapsed() < Duration::from_secs(600) {
+                    return Err("RHVoice недоступен, повтор скачивания позже".into());
+                }
+            }
+        }
         eprintln!("[muse] rhvoice: downloading voice data (first run)");
         let base = self.voice_data();
-        download_extract(RUSSIAN_URL, &base.join("languages/Russian"), |_| true)?;
-        download_extract(IRINA_URL, &base.join("voices/Irina"), |p| {
-            p == "voice.info" || p == "voice.params" || p.starts_with("24000/")
-        })?;
-        if self.data_ready() {
-            eprintln!("[muse] rhvoice: voice data ready");
-            Ok(())
-        } else {
-            Err("данные голоса RHVoice не скачались полностью".into())
+        let result = download_extract(RUSSIAN_URL, &base.join("languages/Russian"), |_| true)
+            .and_then(|_| download_extract(IRINA_URL, &base.join("voices/Irina"), |p| {
+                p == "voice.info" || p == "voice.params" || p.starts_with("24000/")
+            }));
+        match result {
+            Ok(()) if self.data_ready() => {
+                *self.download_failed_at.lock().unwrap() = None;
+                eprintln!("[muse] rhvoice: voice data ready");
+                Ok(())
+            }
+            Ok(()) => {
+                *self.download_failed_at.lock().unwrap() = Some(Instant::now());
+                Err("данные голоса RHVoice не скачались полностью".into())
+            }
+            Err(e) => {
+                *self.download_failed_at.lock().unwrap() = Some(Instant::now());
+                Err(e)
+            }
         }
     }
 
@@ -213,6 +234,14 @@ pub fn b64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::b64;
+
+    #[test]
+    fn download_urls_use_main_branch() {
+        // Репозитории RHVoice/Russian и RHVoice/irina-rus живут на main,
+        // master даёт 404 на codeload.
+        assert!(super::RUSSIAN_URL.ends_with("/Russian/tar.gz/refs/heads/main"));
+        assert!(super::IRINA_URL.ends_with("/irina-rus/tar.gz/refs/heads/main"));
+    }
 
     #[test]
     fn b64_roundtrip_vectors() {
