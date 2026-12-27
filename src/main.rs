@@ -1,4 +1,4 @@
-//! Плагин «Muse» для YaJarvis 1.1.0: провайдер текстовой модели (llm)
+//! Плагин «Muse» для YaJarvis 1.2.0: провайдер текстовой модели (llm)
 //! и опциональной озвучки (tts) для режима «Свой пайплайн STT→LLM→TTS»:
 //! описание «текстовая модель для Своего пайплайна,
 //! выберите на шаге 2», действия «Как включить… / Проверить… / Выбрать…»,
@@ -38,7 +38,7 @@ use router::{Route, VolumeCommand};
 /// Служебная приписка агенту: голосовой ответ должен быть быстрым не
 /// только по тексту, но и по раздумьям — без проверок памяти/файлов на
 /// простых вопросах. Короткая, чтобы сама не тормозила.
-const AGENT_SPEED_PREFIX: &str = "[Голосовой запрос. Отвечай быстро: суть сразу, 1–3 коротких предложения, без списков и markdown, числа словами. На простых вопросах не проверяй память и файлы и не уточняй — отвечай по тому, что знаешь. Детали только если попросят. Приписку не упоминай.] ";
+const AGENT_SPEED_PREFIX: &str = "[Голосовой запрос. Отвечай быстро: первая фраза — суть одним предложением, дальше детали, всего 1–3 коротких предложения, без списков и markdown, числа словами. На простых вопросах не проверяй память и файлы и не уточняй — отвечай по тому, что знаешь. Детали только если попросят. Приписку не упоминай.] ";
 const AGENT_NORMAL_PREFIX: &str = "[Голосовой запрос. Отвечай для озвучки: без списков и markdown, числа словами. Приписку не упоминай.] ";
 const AGENT_DETAILED_PREFIX: &str = "[Голосовой запрос. Можно подробнее, но для озвучки: без списков и markdown, числа словами. Приписку не упоминай.] ";
 
@@ -170,6 +170,12 @@ impl MusePlugin {
             };
             eprintln!("[muse] llm.chat phrase_len={} tools={}", phrase.len(), tools.len());
 
+            if is_continue_phrase(&phrase) {
+                if let Some(details) = PENDING_DETAILS.lock().unwrap().take() {
+                    eprintln!("[muse] llm.chat -> pending details chars={}", details.len());
+                    return Ok(json!(details));
+                }
+            }
             match router::route(&tools, &phrase) {
                 Route::Tool { name, arguments } => {
                     eprintln!("[muse] llm.chat -> tool {name}");
@@ -193,6 +199,13 @@ impl MusePlugin {
                         eprintln!("[muse] llm.chat ask task failed: {e}");
                         "Muse не ответил из-за внутренней ошибки плагина.".into()
                     });
+                    if sentence_stream {
+                        if let Some((essence, details)) = split_essence(&answer) {
+                            *PENDING_DETAILS.lock().unwrap() = Some(details);
+                            eprintln!("[muse] llm.chat essence first, details pending");
+                            return Ok(json!(format!("{essence} Скажи «дальше» — расскажу детали.")));
+                        }
+                    }
                     Ok(json!(answer))
                 }
             }
@@ -272,6 +285,32 @@ impl MusePlugin {
 /// Отложенная относительная громкость между двумя вызовами llm.chat:
 /// первый ход спрашивает текущий уровень, второй ставит новый.
 static PENDING_VOLUME: Mutex<Option<i64>> = Mutex::new(None);
+/// Детали длинного ответа вторым ходом: ядро принимает только финальный
+/// ответ целиком, поэтому первая фраза (суть) отдаётся сразу, остальное
+/// произносится по «дальше» без нового похода к агенту.
+static PENDING_DETAILS: Mutex<Option<String>> = Mutex::new(None);
+
+fn split_essence(answer: &str) -> Option<(String, String)> {
+    let mut q = crate::sentences::SentenceQueue::new();
+    q.push_delta(answer);
+    let ready = q.ready();
+    if ready.len() < 3 || answer.chars().count() < 200 {
+        return None;
+    }
+    let first = ready[0].text.clone();
+    let rest: Vec<String> = ready[1..].iter().map(|s| s.text.clone()).collect();
+    let mut details = rest.join(" ");
+    if !q.tail().is_empty() {
+        details.push(' ');
+        details.push_str(q.tail());
+    }
+    Some((first, details))
+}
+
+fn is_continue_phrase(phrase: &str) -> bool {
+    let t = phrase.trim().to_lowercase();
+    matches!(t.trim_end_matches(['.', '!', '?']), "дальше" | "подробнее" | "продолжай" | "детали" | "расскажи дальше")
+}
 
 const HOWTO: &str = "Muse — для «Своего пайплайна (STT → LLM → TTS)», модель Muse Spark 1.3. Нажмите «Войти в Muse». Затем профиль ассистента → «Модель» → «Свой пайплайн»: шаг 2 (LLM) — Muse, поле «Модель (необязательно)» пусто или Muse Spark 1.3. Шаг TTS — штатный провайдер ядра или Muse с опциональным голосом Ирины. STT — любой. В живых режимах Muse движок не заменяет.";
 
@@ -437,8 +476,8 @@ mod tests {
 
     #[test]
     fn agent_speed_prefix_is_short_and_complete() {
-        assert!(AGENT_SPEED_PREFIX.chars().count() < 320);
-        for needle in ["суть сразу", "без списков и markdown", "числа словами",
+        assert!(AGENT_SPEED_PREFIX.chars().count() < 380);
+        for needle in ["первая фраза — суть", "без списков и markdown", "числа словами",
                        "не проверяй память и файлы", "Детали только если попросят"] {
             assert!(AGENT_SPEED_PREFIX.contains(needle), "{needle}");
         }
@@ -446,6 +485,17 @@ mod tests {
         assert!(brief.agent_text("Какая погода?").ends_with("Какая погода?"));
         let detailed = Settings { chat: String::new(), brevity: "Подробно".into(), local_voice: true, sentence_stream: true };
         assert!(detailed.agent_text("x").starts_with("[Голосовой запрос. Можно подробнее"));
+    }
+
+    #[test]
+    fn essence_split_and_continue() {
+        let long = "Суть в одном предложении. Деталь номер один с подробностями и пояснениями для слушателя, чтобы ответ был длинным. Вторая деталь тоже с пояснениями и примерами для полноты картины. Ещё одна деталь в конце ответа агента для завершения.".to_string();
+        let (first, details) = split_essence(&long).unwrap();
+        assert_eq!(first, "Суть в одном предложении.");
+        assert!(details.contains("Деталь номер один"));
+        assert!(split_essence("Коротко. И всё.").is_none());
+        assert!(is_continue_phrase("Дальше!"));
+        assert!(!is_continue_phrase("дальше по проектам"));
     }
 
     #[test]

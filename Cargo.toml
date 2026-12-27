@@ -1,6 +1,6 @@
 [package]
 name = "muse"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT"
 description = "YaJarvis llm+tts plugin for the custom pipeline: Muse agent as the text model, local RHVoice Irina"

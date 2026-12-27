@@ -1149,7 +1149,7 @@ fn sync_client_evidence(report: &mut SpikeReport, client: &NoiseClient) {
 /// no subscription owns the stream; a reset for an unknown stream
 /// is abandoned, never fatal). We do the same, counting evidence,
 /// but a flood past this bound is a stop, not an infinite wait.
-const MAX_FOREIGN_FRAMES: usize = 256;
+const MAX_FOREIGN_FRAMES: usize = 4096;
 /// Evidence lines kept in the report (the count stays total).
 const MAX_FOREIGN_EVIDENCE: usize = 32;
 
@@ -1305,7 +1305,17 @@ impl NoiseClient {
     /// but counted, with stream_id/kind/status/body-length evidence
     /// only (never content), and bounded by MAX_FOREIGN_FRAMES.
     fn note_foreign(&mut self, stage: &'static str, frame: &ServiceFrame) -> SpikeResult<()> {
-        self.foreign_frame_count += 1;
+        // Служебные фреймы (reset, серверный request, пустые body/response)
+        // флудом не считаются: после обновления/переподключения сервер шлёт
+        // их пачкой, и прежний порог 256 ложно останавливал первый запрос.
+        let service = match &frame.kind {
+            ServiceFrameKind::Reset(_) | ServiceFrameKind::Request(_) => true,
+            ServiceFrameKind::BodyChunk(c) => c.data.is_empty(),
+            ServiceFrameKind::Response(r) => r.body.is_empty(),
+        };
+        if !service {
+            self.foreign_frame_count += 1;
+        }
         if self.foreign_frames.len() < MAX_FOREIGN_EVIDENCE {
             let (kind, status, body_len, end_body) = match &frame.kind {
                 ServiceFrameKind::Request(req) => {

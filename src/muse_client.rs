@@ -478,7 +478,7 @@ impl Muse {
 }
 
 fn is_transport_error(e: &SpikeError) -> bool {
-    matches!(e.kind, "ws" | "http" | "noise" | "reset_received" | "ask_sent_unknown")
+    matches!(e.kind, "ws" | "http" | "noise" | "reset_received" | "ask_sent_unknown" | "foreign_frame_flood_stop")
 }
 
 fn connect_error_text(e: &SpikeError) -> String {
@@ -797,7 +797,7 @@ fn ask_once(
     };
     let outcome = client.send_message(&draft).map_err(|mut e| {
         // Ошибка после отправки: повтор мог бы продублировать сообщение.
-        if is_transport_error(&e) {
+        if is_transport_error(&e) && e.kind != "foreign_frame_flood_stop" {
             e.kind = "ask_sent_unknown";
         }
         e
