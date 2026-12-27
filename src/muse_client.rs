@@ -23,9 +23,10 @@ pub const NOT_CONNECTED: &str =
 
 const SESSION_FILE: &str = "muse-session.json";
 const STATE_FILE: &str = "muse-state.json";
-/// Нет событий подписки столько при уже собранном тексте — считаем ответ полным,
-/// если message_done не пришёл (форма событий живьём ещё не подтверждена).
-const IDLE_DONE: Duration = Duration::from_secs(25);
+/// Финальный текст уже пришёл (message.assistant), но message_done нет:
+/// короткая пауза без событий — и отдаём ответ, не ждём потолок.
+/// Раньше здесь было 25 с: ответ мог висеть почти до капа llm.chat.
+const IDLE_DONE: Duration = Duration::from_secs(3);
 /// Только delta-текст без message_done/final: пауза агента на инструментах
 /// может быть длинной, частичный текст финалом не отдаём рано.
 const IDLE_DONE_DELTA_ONLY: Duration = Duration::from_secs(60);
@@ -387,7 +388,7 @@ impl Muse {
     /// Как ask_blocking, но с потолком ожидания (llm.chat ядра — 30 с)
     /// и необязательным названием чата из настройки плагина: если задано
     /// и отличается от выбранного кнопкой, чат ищется по названию.
-    pub fn ask_blocking_capped(&self, text: &str, cap: Duration, chat_setting: &str) -> String {
+    pub fn ask_blocking_capped(&self, text: &str, cap: Duration, chat_setting: &str, sentence_stream: bool) -> String {
         let started = Instant::now();
         let Some(cookie) = read_json(&self.session_path())
             .and_then(|v| v["hatch_sess"].as_str().map(str::to_string))
@@ -449,7 +450,7 @@ impl Muse {
                 }
             }
             let client = guard.as_mut().unwrap();
-            match ask_once(client, &chat_id, text, &state_path, started, cap) {
+            match ask_once(client, &chat_id, text, &state_path, started, cap, sentence_stream) {
                 Ok(answer) => return answer,
                 Err(e) => {
                     eprintln!(
@@ -631,6 +632,9 @@ pub fn otp_choice_prompt(choice: &str) -> Option<Value> {
 }
 
 struct Collector {
+    /// Предложения по мере дельт: номера, дедуп, сверка с финалом.
+    queue: crate::sentences::SentenceQueue,
+    first_sentence_at: Option<Duration>,
     text: String,
     final_text: Option<String>,
     assistant_id: Option<String>,
@@ -641,7 +645,7 @@ struct Collector {
 
 impl Collector {
     fn new() -> Self {
-        Collector { text: String::new(), final_text: None, assistant_id: None, first_token_at: None, done: false, events: 0 }
+        Collector { queue: crate::sentences::SentenceQueue::new(), first_sentence_at: None, text: String::new(), final_text: None, assistant_id: None, first_token_at: None, done: false, events: 0 }
     }
 
     fn feed(&mut self, events: &[Value], started: Instant) {
@@ -662,10 +666,20 @@ impl Collector {
                         }
                         self.text.push_str(delta);
                         self.events += 1;
+                        let fresh = self.queue.push_delta(delta);
+                        if self.first_sentence_at.is_none() && !fresh.is_empty() {
+                            self.first_sentence_at = Some(started.elapsed());
+                            eprintln!(
+                                "[muse] muse first sentence ready {} ms seq={}",
+                                started.elapsed().as_millis(),
+                                fresh[0].seq
+                            );
+                        }
                     }
                 }
                 "delta.message_done" => {
                     if let Some(content) = payload["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                        self.queue.reconcile_final(&speech_text(content));
                         self.final_text = Some(content.to_string());
                     }
                     self.done = true;
@@ -675,6 +689,7 @@ impl Collector {
                         if self.first_token_at.is_none() {
                             self.first_token_at = Some(started.elapsed());
                         }
+                        self.queue.reconcile_final(&speech_text(content));
                         self.final_text = Some(content.to_string());
                     }
                 }
@@ -686,6 +701,20 @@ impl Collector {
     fn answer(&self) -> String {
         let raw = self.final_text.clone().unwrap_or_else(|| self.text.clone());
         speech_text(&raw)
+    }
+
+    /// На потолке ожидания: только завершённые предложения из очереди,
+    /// без обрезка посреди слова. None — завершённых предложений нет.
+    fn complete_sentences_answer(&self) -> Option<String> {
+        if self.queue.ready().is_empty() || !self.queue.is_contiguous() {
+            return None;
+        }
+        let joined = self.queue.joined();
+        if self.queue.tail().is_empty() {
+            Some(speech_text(&joined))
+        } else {
+            Some(format!("{} Дальше — в чате «Колонка».", speech_text(&joined)))
+        }
     }
 }
 
@@ -731,6 +760,7 @@ fn ask_once(
     state_path: &Path,
     started: Instant,
     cap: Duration,
+    sentence_stream: bool,
 ) -> Result<String, SpikeError> {
     // Подписка на наш чат (route = session_id), старые события сбросить.
     // Свежий draft-чат сервер ещё не знает: resubscribe падает protocol,
@@ -805,6 +835,7 @@ fn ask_once(
 
     let mut collector = Collector::new();
     if !outcome.delta_text.trim().is_empty() {
+        collector.queue.push_delta(&outcome.delta_text);
         collector.text = outcome.delta_text.clone();
         collector.first_token_at = Some(started.elapsed());
     }
@@ -826,6 +857,16 @@ fn ask_once(
             if collector.text.trim().is_empty() && collector.final_text.is_none() {
                 return Ok("Muse не успел ответить вовремя, задача продолжается в чате. Спросите ещё раз чуть позже.".into());
             }
+            if sentence_stream {
+                if let Some(answer) = collector.complete_sentences_answer() {
+                    eprintln!(
+                        "[muse] muse cap: complete sentences={} first_sentence_ms={:?}",
+                        collector.queue.ready().len(),
+                        collector.first_sentence_at.map(|d| d.as_millis())
+                    );
+                    return Ok(answer);
+                }
+            }
             return Ok(collector.answer());
         }
         let (events, _dropped) = client.poll_thread_events(500)?;
@@ -842,8 +883,10 @@ fn ask_once(
             collector.feed(&events, started);
             if collector.done {
                 eprintln!(
-                    "[muse] muse answer done first_token_ms={:?} total_ms={} text_len={}",
+                    "[muse] muse answer done first_token_ms={:?} first_sentence_ms={:?} sentences={} total_ms={} text_len={}",
                     collector.first_token_at.map(|d| d.as_millis()),
+                    collector.first_sentence_at.map(|d| d.as_millis()),
+                    collector.queue.ready().len(),
                     started.elapsed().as_millis(),
                     collector.answer().len()
                 );

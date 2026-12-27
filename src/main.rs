@@ -1,4 +1,4 @@
-//! Плагин «Muse» для YaJarvis 1.0.1: провайдер текстовой модели (llm)
+//! Плагин «Muse» для YaJarvis 1.1.0: провайдер текстовой модели (llm)
 //! и опциональной озвучки (tts) для режима «Свой пайплайн STT→LLM→TTS»:
 //! описание «текстовая модель для Своего пайплайна,
 //! выберите на шаге 2», действия «Как включить… / Проверить… / Выбрать…»,
@@ -11,6 +11,12 @@
 //! текст для озвучки. Ядро ждёт llm.chat 30 с: потолок внутри — 27 с,
 //! приписка агенту на скорость сохраняется.
 //!
+//! Стриминг по предложениям: контракт llm.chat частичный текст не
+//! принимает (один вызов — один финальный ответ), поэтому предложения
+//! готовятся очередью внутри плагина по мере дельт (модуль sentences:
+//! номера, дедуп, сверка с финалом), ответ отдаётся сразу по готовности
+//! без лишних пауз, на потолке — только завершённые предложения.
+//!
 //! tts.speak: опциональный локальный RHVoice, голос Ирина, PCM16 mono
 //! 24000 Гц base64. Локальный голос не обязателен: на шаге TTS можно
 //! выбрать штатный провайдер ядра, а настройка плагина выключает
@@ -22,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod muse_client;
+mod sentences;
 mod rhvoice;
 mod router;
 use muse_client::Muse;
@@ -46,17 +53,21 @@ struct Settings {
     brevity: String,
     /// Локальный голос RHVoice включён (опционален).
     local_voice: bool,
+    /// Очередь предложений по мере дельт (см. модуль sentences).
+    sentence_stream: bool,
 }
 
 impl Settings {
     fn from_map(m: &Map<String, Value>) -> Self {
         let get = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
         let voice = get("local_voice");
+        let stream = get("sentence_stream");
         Settings {
             chat: get("chat"),
             brevity: get("brevity"),
             // По умолчанию включён; выключается явным выбором в настройках.
             local_voice: !voice.starts_with("Выключен"),
+            sentence_stream: !stream.starts_with("Выключен"),
         }
     }
     fn agent_text(&self, user_text: &str) -> String {
@@ -173,8 +184,9 @@ impl MusePlugin {
                 Route::Agent => {
                     let text = settings.agent_text(&phrase);
                     let chat_setting = settings.chat.clone();
+                    let sentence_stream = settings.sentence_stream;
                     let answer = tokio::task::spawn_blocking(move || {
-                        muse.ask_blocking_capped(&text, LLM_CAP, &chat_setting)
+                        muse.ask_blocking_capped(&text, LLM_CAP, &chat_setting, sentence_stream)
                     })
                     .await
                     .unwrap_or_else(|e| {
@@ -432,7 +444,7 @@ mod tests {
         }
         let brief = Settings::default();
         assert!(brief.agent_text("Какая погода?").ends_with("Какая погода?"));
-        let detailed = Settings { chat: String::new(), brevity: "Подробно".into(), local_voice: true };
+        let detailed = Settings { chat: String::new(), brevity: "Подробно".into(), local_voice: true, sentence_stream: true };
         assert!(detailed.agent_text("x").starts_with("[Голосовой запрос. Можно подробнее"));
     }
 
