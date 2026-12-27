@@ -1,0 +1,225 @@
+//! Локальная озвучка RHVoice (голос Ирина): дословно, бесплатно, без сети.
+//! Движок — helper-бинарник `rhvoice-tts` в ZIP плагина (статическая сборка
+//! RHVoice, GPL-2.0). Данные голоса и языка в репозиторий и ZIP не кладутся
+//! из-за лицензии голоса: скачиваются при первом запуске с официальных
+//! репозиториев RHVoice в data-каталог плагина (~18 МБ).
+//! Протокол helper: stdin — фраза одной строкой UTF-8; stdout — кадры
+//! u32 LE длина + PCM16 mono 24000 Гц, кадр длины 0 — конец фразы.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::Mutex;
+
+const RUSSIAN_URL: &str = "https://codeload.github.com/RHVoice/Russian/tar.gz/refs/heads/master";
+const IRINA_URL: &str = "https://codeload.github.com/RHVoice/irina-rus/tar.gz/refs/heads/master";
+
+pub struct RhVoice {
+    data_dir: PathBuf,
+    inner: Mutex<Option<Helper>>,
+}
+
+struct Helper {
+    child: Child,
+    stdin: ChildStdin,
+    pcm_rx: mpsc::Receiver<Vec<u8>>,
+    done_rx: mpsc::Receiver<()>,
+}
+
+impl RhVoice {
+    pub fn new(data_dir: PathBuf) -> Self {
+        RhVoice { data_dir, inner: Mutex::new(None) }
+    }
+
+    fn voice_data(&self) -> PathBuf {
+        self.data_dir.join("rhvoice-data")
+    }
+
+    fn data_ready(&self) -> bool {
+        self.voice_data().join("voices/Irina/voice.info").exists()
+            && self.voice_data().join("languages/Russian/language.info").exists()
+    }
+
+    /// Скачать данные языка и голоса при первом запуске (блокирующе).
+    pub fn ensure_data_blocking(&self) -> Result<(), String> {
+        if self.data_ready() {
+            return Ok(());
+        }
+        eprintln!("[muse] rhvoice: downloading voice data (first run)");
+        let base = self.voice_data();
+        download_extract(RUSSIAN_URL, &base.join("languages/Russian"), |_| true)?;
+        download_extract(IRINA_URL, &base.join("voices/Irina"), |p| {
+            p == "voice.info" || p == "voice.params" || p.starts_with("24000/")
+        })?;
+        if self.data_ready() {
+            eprintln!("[muse] rhvoice: voice data ready");
+            Ok(())
+        } else {
+            Err("данные голоса RHVoice не скачались полностью".into())
+        }
+    }
+
+    fn helper_path(&self) -> Result<PathBuf, String> {
+        // Остальные файлы ZIP лежат в родительской директории data (0644):
+        // копируем helper в data и ставим 0700.
+        let dst = self.data_dir.join("rhvoice-tts");
+        if !dst.exists() {
+            let src = self
+                .data_dir
+                .parent()
+                .map(|p| p.join("rhvoice-tts"))
+                .filter(|p| p.exists())
+                .ok_or("helper rhvoice-tts не найден в пакете плагина")?;
+            std::fs::copy(&src, &dst).map_err(|e| format!("копирование rhvoice-tts: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        Ok(dst)
+    }
+
+    fn start_helper(&self) -> Result<Helper, String> {
+        self.ensure_data_blocking()?;
+        let bin = self.helper_path()?;
+        let mut child = Command::new(&bin)
+            .arg(self.voice_data())
+            .arg("Irina")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("запуск rhvoice-tts: {e}"))?;
+        let stdin = child.stdin.take().ok_or("rhvoice-tts stdin")?;
+        let mut stdout = child.stdout.take().ok_or("rhvoice-tts stdout")?;
+        let stderr = child.stderr.take().ok_or("rhvoice-tts stderr")?;
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            loop {
+                let mut len_buf = [0u8; 4];
+                if stdout.read_exact(&mut len_buf).is_err() { break; }
+                let n = u32::from_le_bytes(len_buf) as usize;
+                if n == 0 {
+                    if done_tx.send(()).is_err() { break; }
+                    continue;
+                }
+                if n > 16 * 1024 * 1024 { break; }
+                let mut buf = vec![0u8; n];
+                if stdout.read_exact(&mut buf).is_err() { break; }
+                if pcm_tx.send(buf).is_err() { break; }
+            }
+        });
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                match line {
+                    Ok(l) => eprintln!("[rhvoice] {l}"),
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Helper { child, stdin, pcm_rx, done_rx })
+    }
+
+    /// Синтез фразы целиком (блокирующе, быстро: RTF ~0.19 на Мини 2).
+    /// Возвращает PCM16 mono 24000 Гц.
+    pub fn synth_blocking(&self, text: &str) -> Result<Vec<u8>, String> {
+        let text: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        if text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self.inner.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(self.start_helper()?);
+        }
+        let helper = guard.as_mut().unwrap();
+        // Остатки прошлого синтеза не должны примешаться.
+        while helper.pcm_rx.try_recv().is_ok() {}
+        while helper.done_rx.try_recv().is_ok() {}
+        if let Err(e) = writeln!(helper.stdin, "{text}").and_then(|_| helper.stdin.flush()) {
+            *guard = None;
+            return Err(format!("rhvoice-tts запись: {e}"));
+        }
+        let mut pcm = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            while let Ok(chunk) = helper.pcm_rx.try_recv() {
+                pcm.extend_from_slice(&chunk);
+            }
+            if helper.done_rx.try_recv().is_ok() {
+                while let Ok(chunk) = helper.pcm_rx.try_recv() {
+                    pcm.extend_from_slice(&chunk);
+                }
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                if let Some(mut h) = guard.take() {
+                    let _ = h.child.kill();
+                }
+                return Err("rhvoice-tts таймаут синтеза".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(pcm)
+    }
+}
+
+fn download_extract(url: &str, dst: &Path, keep: impl Fn(&str) -> bool) -> Result<(), String> {
+    let resp = ureq::get(url).call().map_err(|e| format!("скачивание {url}: {e}"))?;
+    let reader = resp.into_body().into_reader();
+    let gz = flate2::read::GzDecoder::new(reader);
+    let mut archive = tar::Archive::new(gz);
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path().map_err(|e| e.to_string())?.into_owned();
+        // Первая компонента — корень репозитория в tarball GitHub.
+        let rel: PathBuf = path.components().skip(1).collect();
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() || !keep(&rel_str) || rel_str.contains("..") {
+            continue;
+        }
+        let out = dst.join(&rel);
+        if entry.header().entry_type().is_dir() {
+            let _ = std::fs::create_dir_all(&out);
+        } else {
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            std::fs::write(&out, buf).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Base64 для tts.speak audio (без лишней зависимости).
+pub fn b64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::b64;
+
+    #[test]
+    fn b64_roundtrip_vectors() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foo"), "Zm9v");
+        assert_eq!(b64(&[0xff, 0x00, 0x7f]), "/wB/");
+    }
+}

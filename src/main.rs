@@ -1,0 +1,413 @@
+//! Плагин «Muse» для YaJarvis 1.0.0: провайдер текстовой модели (llm)
+//! и озвучки (tts) для режима «Свой пайплайн STT→LLM→TTS» — по образцу
+//! DeepSeek-плагина: описание «текстовая модель для Своего пайплайна,
+//! выберите на шаге 2», действия «Как включить… / Проверить… / Выбрать…»,
+//! но вместо API-ключа и модели — вход в Muse кнопками и выбор чата.
+//!
+//! llm.chat: команды колонке и дому (громкость, умный дом, музыка,
+//! погода, таймеры) детерминированно уходят в инструменты ядра
+//! tool_calls; всё остальное — агенту Muse напрямую (модуль
+//! muse_client: нативный логин из панели, выбранный чат), ответ —
+//! текст для озвучки. Ядро ждёт llm.chat 30 с: потолок внутри — 27 с,
+//! приписка агенту на скорость сохраняется.
+//!
+//! tts.speak: локальный RHVoice, голос Ирина, PCM16 mono 24000 Гц
+//! base64; данные голоса скачиваются при первом запуске.
+
+use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+mod muse_client;
+mod rhvoice;
+mod router;
+use muse_client::Muse;
+use rhvoice::RhVoice;
+use router::{Route, VolumeCommand};
+
+/// Служебная приписка агенту: голосовой ответ должен быть быстрым не
+/// только по тексту, но и по раздумьям — без проверок памяти/файлов на
+/// простых вопросах. Короткая, чтобы сама не тормозила.
+const AGENT_SPEED_PREFIX: &str = "[Голосовой запрос. Отвечай быстро: суть сразу, 1–3 коротких предложения, без списков и markdown, числа словами. На простых вопросах не проверяй память и файлы и не уточняй — отвечай по тому, что знаешь. Детали только если попросят. Приписку не упоминай.] ";
+const AGENT_NORMAL_PREFIX: &str = "[Голосовой запрос. Отвечай для озвучки: без списков и markdown, числа словами. Приписку не упоминай.] ";
+const AGENT_DETAILED_PREFIX: &str = "[Голосовой запрос. Можно подробнее, но для озвучки: без списков и markdown, числа словами. Приписку не упоминай.] ";
+
+/// Потолок llm.chat: ядро ждёт 30 с, оставляем запас на дорогу.
+const LLM_CAP: Duration = Duration::from_secs(27);
+
+#[derive(Clone, Default)]
+struct Settings {
+    /// Название чата Muse из настройки (пусто — выбранный кнопкой/«Колонка»).
+    chat: String,
+    /// Краткость ответов: brief | normal | detailed.
+    brevity: String,
+}
+
+impl Settings {
+    fn from_map(m: &Map<String, Value>) -> Self {
+        let get = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        Settings { chat: get("chat"), brevity: get("brevity") }
+    }
+    fn agent_text(&self, user_text: &str) -> String {
+        let prefix = if self.brevity.starts_with("Подробно") {
+            AGENT_DETAILED_PREFIX
+        } else if self.brevity.starts_with("Обычно") {
+            AGENT_NORMAL_PREFIX
+        } else {
+            AGENT_SPEED_PREFIX
+        };
+        format!("{prefix}{user_text}")
+    }
+}
+
+struct MusePlugin {
+    settings: Arc<Mutex<Settings>>,
+    muse: Arc<Muse>,
+    rhvoice: Arc<RhVoice>,
+}
+
+/// Последняя фраза пользователя из messages ядра
+/// (system, история, user; после tool_calls — assistant + tool).
+fn last_user_text(messages: &[Value]) -> Option<String> {
+    messages.iter().rev().find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Результаты инструментов в хвосте messages: ядро выполнило наш
+/// tool_calls и зовёт llm.chat ещё раз — ответом будет текст результата,
+/// а не новый поход к агенту.
+fn trailing_tool_results(messages: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in messages.iter().rev() {
+        if m["role"] == "tool" {
+            if let Some(text) = m["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(text.to_string());
+            }
+        } else {
+            break;
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Текст результата инструмента для озвучки: служебные хвосты ядра
+/// («Скажи коротко.», «Не повторяй…») не произносим.
+fn speakable_tool_result(text: &str) -> String {
+    let mut out = text.trim().to_string();
+    for tail in [
+        " Скажи коротко.", " Скажи это коротко.", " Продолжай отвечать, о подсветке не говори.",
+        " Не повторяй действие и не озвучивай подтверждение.",
+    ] {
+        if let Some(stripped) = out.strip_suffix(tail) {
+            out = stripped.trim().to_string();
+        }
+    }
+    out
+}
+
+fn tool_calls_reply(name: &str, arguments: &Value) -> Value {
+    json!({"text": "", "tool_calls": [{
+        "id": "call_1",
+        "name": name,
+        "arguments": arguments.to_string(),
+    }]})
+}
+
+impl MusePlugin {
+    fn llm_chat(&self, params: Value) -> Response<'_> {
+        let muse = self.muse.clone();
+        let settings = self.settings.lock().unwrap().clone();
+        // Относительная громкость («громче/тише») между двумя ходами.
+        let pending = PENDING_VOLUME.lock().unwrap().take();
+        Box::pin(async move {
+            let messages: Vec<Value> = params["messages"].as_array().cloned().unwrap_or_default();
+            let tools: Vec<Value> = params["tools"].as_array().cloned().unwrap_or_default();
+
+            // Второй ход после tool_calls: результат инструмента — ответ.
+            let results = trailing_tool_results(&messages);
+            if !results.is_empty() {
+                // Относительная громкость: узнали текущий уровень — ставим новый.
+                if let Some(delta) = pending {
+                    if let Some(level) = results.iter().find_map(|r| router::parse_volume_level(r)) {
+                        let target = (level + delta).clamp(0, 10);
+                        eprintln!("[muse] volume relative {level} {delta:+} -> {target}");
+                        return Ok(tool_calls_reply("set_speaker_volume", &json!({"level": target})));
+                    }
+                }
+                let text = results.iter().map(|r| speakable_tool_result(r))
+                    .filter(|r| !r.is_empty()).collect::<Vec<_>>().join(" ");
+                eprintln!("[muse] llm.chat tool result chars={}", text.len());
+                return Ok(json!(if text.is_empty() { "Готово.".to_string() } else { text }));
+            }
+
+            let Some(phrase) = last_user_text(&messages) else {
+                return Ok(json!("Не расслышал вопрос, повторите, пожалуйста."));
+            };
+            eprintln!("[muse] llm.chat phrase_len={} tools={}", phrase.len(), tools.len());
+
+            match router::route(&tools, &phrase) {
+                Route::Tool { name, arguments } => {
+                    eprintln!("[muse] llm.chat -> tool {name}");
+                    if name == "set_speaker_volume" {
+                        if let Some(VolumeCommand::Relative(delta)) = router::parse_volume_command(&phrase) {
+                            // Запоминаем для второго хода с результатом.
+                            *PENDING_VOLUME.lock().unwrap() = Some(delta);
+                        }
+                    }
+                    Ok(tool_calls_reply(&name, &arguments))
+                }
+                Route::Agent => {
+                    let text = settings.agent_text(&phrase);
+                    let chat_setting = settings.chat.clone();
+                    let answer = tokio::task::spawn_blocking(move || {
+                        muse.ask_blocking_capped(&text, LLM_CAP, &chat_setting)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("[muse] llm.chat ask task failed: {e}");
+                        "Muse не ответил из-за внутренней ошибки плагина.".into()
+                    });
+                    Ok(json!(answer))
+                }
+            }
+        })
+    }
+
+    fn tts_speak(&self, params: Value) -> Response<'_> {
+        let rhvoice = self.rhvoice.clone();
+        Box::pin(async move {
+            let text = params["text"].as_str().unwrap_or("").trim().to_string();
+            if text.is_empty() {
+                return Err("Пустой текст для озвучки".into());
+            }
+            let pcm = tokio::task::spawn_blocking(move || rhvoice.synth_blocking(&text))
+                .await
+                .map_err(|e| format!("RHVoice: {e}"))??;
+            if pcm.is_empty() {
+                return Err("RHVoice не синтезировал звук".into());
+            }
+            eprintln!("[muse] tts.speak pcm={}", pcm.len());
+            Ok(json!({"audio": rhvoice::b64(&pcm), "rate": 24000}))
+        })
+    }
+
+    fn panel_action(&self, params: Value) -> Response<'_> {
+        let muse = self.muse.clone();
+        Box::pin(async move {
+            let action = params["action"].as_str().unwrap_or("").to_string();
+            let step = params["step"].as_str().unwrap_or("").to_string();
+            let value = params["value"].as_str().unwrap_or("").to_string();
+            // Логин и список чатов ходят в сеть блокирующе; ядро ждёт 21 с.
+            let result = tokio::task::spawn_blocking(move || match action.as_str() {
+                "how-to" => json!({"message": HOWTO}),
+                "login" => {
+                    if step == "otp" {
+                        if let Some(prompt) = muse_client::otp_choice_prompt(&value) {
+                            return prompt;
+                        }
+                        let step = match value.as_str() {
+                            "password" => "otp_password",
+                            "resend" => "otp_resend",
+                            _ => "otp",
+                        };
+                        return muse.login_step(step, &value);
+                    }
+                    muse.login_step(&step, &value)
+                }
+                "check" => json!({"message": check_message(&muse)}),
+                "select-chat" => chat_action(&muse, &step, &value),
+                "logout" => json!({"message": muse.logout()}),
+                _ => json!({"message": "Неизвестное действие."}),
+            })
+            .await;
+            match result {
+                Ok(value) => Ok(muse_client::sanitize_panel_reply(value)),
+                Err(e) => {
+                    eprintln!("[muse] panel.action task failed: {e}");
+                    Ok(json!({"message": "Внутренняя ошибка плагина, попробуйте ещё раз."}))
+                }
+            }
+        })
+    }
+}
+
+/// Отложенная относительная громкость между двумя вызовами llm.chat:
+/// первый ход спрашивает текущий уровень, второй ставит новый.
+static PENDING_VOLUME: Mutex<Option<i64>> = Mutex::new(None);
+
+const HOWTO: &str = "Muse собран для режима «Свой пайплайн (STT → LLM → TTS)». Сначала нажмите «Войти в Muse» в этой карточке. Затем откройте профиль ассистента → вкладка «Модель» → выберите «Свой пайплайн (STT → LLM → TTS)». В поле «2. Текстовая модель (LLM)» выберите Muse, на шаге озвучки (TTS) — тоже Muse, если хотите голос Ирины. Для STT выберите провайдера там же. В живых режимах (Gemini Live и др.) Muse не заменяет голосовой движок.";
+
+/// Как check у DeepSeek: состояние + напоминание про шаг пайплайна.
+fn check_message(muse: &Muse) -> String {
+    if muse.logged_in() {
+        format!("Вход в Muse работает. Чат для колонки: «{}». Озвучка: RHVoice Ирина, локально. Muse становится основным мозгом только в режиме «Свой пайплайн (STT → LLM → TTS)» — выберите его на шаге «2. Текстовая модель (LLM)».", muse.chat_title())
+    } else {
+        "Вход в Muse не выполнен. Нажмите «Войти в Muse» в этой карточке, затем выберите Muse в профиле ассистента → «Свой пайплайн (STT → LLM → TTS)» → «2. Текстовая модель (LLM)».".into()
+    }
+}
+
+fn chat_action(muse: &Muse, step: &str, value: &str) -> Value {
+    match step {
+        "" => match muse.list_chats_blocking() {
+            Ok(chats) => {
+                // Как select-model у DeepSeek: текущий первым, с пометкой «(сейчас)».
+                let current = muse.chat_title();
+                let mut ordered: Vec<&(String, String)> = chats.iter()
+                    .filter(|(_, title)| *title == current).collect();
+                ordered.extend(chats.iter().filter(|(_, title)| *title != current));
+                let mut options: Vec<Value> = ordered.iter().map(|(id, title)| {
+                    // Пустой id — главный чат; панели нужен непустой value.
+                    let value = if id.is_empty() { "__main__".to_string() } else { id.clone() };
+                    let label = if *title == current { format!("{title} (сейчас)") } else { title.clone() };
+                    json!({"value": value, "label": label})
+                }).collect();
+                options.push(json!({"value": "__new__", "label": "Новый отдельный чат «Колонка»"}));
+                json!({"message": format!("Текущий чат: {current}. Выберите чат Muse для «Своего пайплайна (STT → LLM → TTS)»:"),
+                       "prompt": {"step": "chat", "type": "select",
+                                  "label": "Чат Muse", "options": options}})
+            }
+            Err(e) => json!({"message": e}),
+        },
+        "chat" => {
+            // Название берём из списка заново: value — только id.
+            if value == "__new__" {
+                return json!({"message": muse.select_chat("__new__", "Колонка")});
+            }
+            let id = if value == "__main__" { "" } else { value };
+            let title = muse.list_chats_blocking().ok()
+                .and_then(|chats| chats.into_iter().find(|(cid, _)| cid == id).map(|(_, t)| t))
+                .unwrap_or_else(|| if id.is_empty() { "Главный чат".into() } else { "Выбранный чат".into() });
+            json!({"message": format!("{} Он применяется в «Своём пайплайне (STT → LLM → TTS)» на шаге LLM.", muse.select_chat(id, &title))})
+        }
+        _ => json!({"message": "Неизвестный шаг выбора чата."}),
+    }
+}
+
+impl Plugin for MusePlugin {
+    fn configure(&self, settings: Map<String, Value>) {
+        *self.settings.lock().unwrap() = Settings::from_map(&settings);
+        eprintln!("[muse] configure");
+    }
+
+    fn request(&self, method: &str, params: Value) -> Response<'_> {
+        match method {
+            "llm.chat" => self.llm_chat(params),
+            "tts.speak" => self.tts_speak(params),
+            "tts.voices" => Box::pin(async move {
+                Ok(json!([{"id": "irina", "name": "Ирина", "note": "RHVoice, локально на колонке"}]))
+            }),
+            "panel.action" => self.panel_action(params),
+            // Ядро рассылает нормализованную фразу плагинам с командами;
+            // своих команд у нас нет — фраза не наша, пропускаем дальше.
+            "command" => Box::pin(async move { Ok(Value::Null) }),
+            "voice.command" => Box::pin(async move { Ok(json!({"status": "declined"})) }),
+            other => {
+                eprintln!("[muse] unknown method {other}");
+                Box::pin(async move { Ok(Value::Null) })
+            }
+        }
+    }
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> std::io::Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    eprintln!("[muse] starting (llm+tts provider for custom pipeline)");
+    process::serve_rpc(|init, _host| {
+        // Рабочая директория плагина = его data (сохраняется при обновлениях).
+        let data_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let muse = Arc::new(Muse::new(data_dir.clone()));
+        // Постоянный коннект к Muse: подключаемся заранее и держим живым,
+        // чтобы вопрос не ждал подключение. Отдельный поток: клиент блокирующий.
+        let keeper = muse.clone();
+        std::thread::spawn(move || loop {
+            keeper.keepalive_blocking();
+            std::thread::sleep(Duration::from_secs(45));
+        });
+        let rhvoice = Arc::new(RhVoice::new(data_dir));
+        // Прогрев/скачивание голоса заранее, чтобы первая озвучка не ждала.
+        let rhv = rhvoice.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = rhv.ensure_data_blocking() {
+                eprintln!("[muse] rhvoice data: {e}");
+            } else {
+                let _ = rhv.synth_blocking("Привет.");
+                eprintln!("[muse] rhvoice warm");
+            }
+        });
+        Ok(Box::new(MusePlugin {
+            settings: Arc::new(Mutex::new(Settings::from_map(&init.settings))),
+            muse,
+            rhvoice,
+        }))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_user_and_tool_results() {
+        let messages = vec![
+            json!({"role": "system", "content": "инструкции"}),
+            json!({"role": "user", "content": "включи ёлку"}),
+        ];
+        assert_eq!(last_user_text(&messages).as_deref(), Some("включи ёлку"));
+        assert!(trailing_tool_results(&messages).is_empty());
+
+        // Второй ход ядра после tool_calls.
+        let messages = vec![
+            json!({"role": "system", "content": "инструкции"}),
+            json!({"role": "user", "content": "включи ёлку"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "alice_command", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "Ёлка включена. Скажи коротко."}),
+        ];
+        assert_eq!(trailing_tool_results(&messages), vec!["Ёлка включена. Скажи коротко."]);
+        assert_eq!(speakable_tool_result("Ёлка включена. Скажи коротко."), "Ёлка включена.");
+    }
+
+    #[test]
+    fn tool_calls_reply_shape_matches_core() {
+        // ask_plugin ядра: {text, tool_calls:[{id,name,arguments:строка-JSON-объект}]}
+        let reply = tool_calls_reply("set_speaker_volume", &json!({"level": 5}));
+        assert_eq!(reply["tool_calls"][0]["id"], "call_1");
+        assert_eq!(reply["tool_calls"][0]["name"], "set_speaker_volume");
+        let args: Value = serde_json::from_str(reply["tool_calls"][0]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({"level": 5}));
+    }
+
+    #[test]
+    fn tts_voices_and_speak_format() {
+        // Формат tts.speak: {audio: base64 PCM16 mono, rate: 24000}.
+        let pcm: Vec<u8> = vec![0, 0, 1, 0, 255, 255];
+        let reply = json!({"audio": rhvoice::b64(&pcm), "rate": 24000});
+        assert_eq!(reply["rate"], 24000);
+        assert_eq!(reply["audio"], "AAABAP//");
+    }
+
+    #[test]
+    fn agent_speed_prefix_is_short_and_complete() {
+        assert!(AGENT_SPEED_PREFIX.chars().count() < 320);
+        for needle in ["суть сразу", "без списков и markdown", "числа словами",
+                       "не проверяй память и файлы", "Детали только если попросят"] {
+            assert!(AGENT_SPEED_PREFIX.contains(needle), "{needle}");
+        }
+        let brief = Settings::default();
+        assert!(brief.agent_text("Какая погода?").ends_with("Какая погода?"));
+        let detailed = Settings { chat: String::new(), brevity: "Подробно".into() };
+        assert!(detailed.agent_text("x").starts_with("[Голосовой запрос. Можно подробнее"));
+    }
+
+    #[test]
+    fn howto_mentions_pipeline_steps() {
+        for needle in ["Свой пайплайн (STT → LLM → TTS)", "2. Текстовая модель (LLM)", "Войти в Muse", "Ирины"] {
+            assert!(HOWTO.contains(needle), "{needle}");
+        }
+        assert!(HOWTO.chars().count() <= 500, "message панели <= 500 знаков");
+    }
+}

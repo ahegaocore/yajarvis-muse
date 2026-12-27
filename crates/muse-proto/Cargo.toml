@@ -1,0 +1,34 @@
+[package]
+name = "muse-proto"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Real Noise XX crypto (docs/ARCHITECTURE.md: snow). Only the primitives the
+# original web path uses: X25519 + AES-256-GCM + SHA-256.
+snow = { version = "0.10", default-features = false, features = [
+    "std",
+    "default-resolver",
+    "use-aes-gcm",
+    "use-sha2",
+    "use-curve25519",
+    "use-getrandom",
+] }
+serde_json = "1.0"
+# zstd codec (bundle level 3 / window <= 8 MiB; see src/zstd_codec.rs).
+zstd = "0.13"
+# RFC 6455 client for the gateway WS layer (src/ws.rs); rustls + webpki
+# roots for wss, plain ws only for the local mock-server tests.
+tungstenite = { version = "0.26", default-features = false, features = [
+    "handshake",
+    "rustls-tls-webpki-roots",
+] }
+# SEV-SNP attestation (src/attestation.rs): report_data binding hash,
+# chip-allowlist Merkle digest, Ed25519 transparency proofs, VCEK P-384
+# report signature, AMD RSA-PSS chain/CRL signatures.
+sha2 = "0.10"
+ed25519-dalek = "2"
+p384 = { version = "0.13", features = ["ecdsa"] }
+rsa = { version = "0.9", features = ["sha2"] }
+signature = "2"
+

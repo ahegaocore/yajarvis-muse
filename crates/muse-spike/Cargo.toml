@@ -1,0 +1,18 @@
+[package]
+name = "muse-spike"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+muse-auth = { path = "../muse-auth" }
+muse-api = { path = "../muse-api" }
+muse-proto = { path = "../muse-proto" }
+serde_json = "1.0"
+# WSS client for the auth transport; same version as muse-proto.
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# HTTPS BFF client (src/bff.rs): rustls with the ring provider and
+# webpki roots. No TLS impersonation: plain rustls ClientHello.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+webpki-roots = "0.26"
+rustls-pki-types = "1"
+

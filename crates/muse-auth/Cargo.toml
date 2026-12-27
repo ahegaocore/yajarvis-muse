@@ -1,0 +1,10 @@
+[package]
+name = "muse-auth"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Response JSON parsing for the HatchAuthAPI transport model (cycle 41);
+# already in the workspace lockfile via muse-api/muse-proto.
+serde_json = { version = "1.0", features = ["preserve_order"] }
+
