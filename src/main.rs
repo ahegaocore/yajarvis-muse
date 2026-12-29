@@ -1,4 +1,4 @@
-//! Плагин «Muse» для YaJarvis 1.3.1: провайдер текстовой модели (llm)
+//! Плагин «Muse» для YaJarvis 1.3.3: провайдер текстовой модели (llm)
 //! для режима «Свой пайплайн STT→LLM→TTS»:
 //! описание «текстовая модель для Своего пайплайна,
 //! выберите на шаге 2», действия «Как включить… / Проверить… / Выбрать…»,
@@ -88,6 +88,10 @@ fn cleanup_legacy_rhvoice(data_dir: &std::path::Path) -> u64 {
     freed
 }
 
+/// Режим молчания объявлений: либо тихие часы, либо яркость часов.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SilenceMode { QuietHours, Brightness }
+
 #[derive(Clone)]
 struct Settings {
     /// Название чата Muse из настройки (пусто — выбранный кнопкой/«Колонка»).
@@ -105,13 +109,19 @@ struct Settings {
     /// В тихие часы: true — выключены, false — своя громкость.
     quiet_off: bool,
     quiet_volume: u8,
+    silence_mode: SilenceMode,
+    /// Порог яркости часов, %: выше — озвучивать объявления,
+    /// на пороге и ниже — молчать (ночь, все спят). 0 — выключено.
+    brightness_threshold: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings { chat: String::new(), brevity: String::new(), announce: true,
             announce_volume: None, quiet_start: "23:00".into(), quiet_end: "08:00".into(),
-            quiet_off: true, quiet_volume: 2 }
+            quiet_off: true, quiet_volume: 2,
+            // Дефолт прежний — тихие часы; яркость включается переключателем.
+            silence_mode: SilenceMode::QuietHours, brightness_threshold: 10 }
     }
 }
 
@@ -127,6 +137,14 @@ impl Settings {
             quiet_end: { let v=get("quiet_end"); if v.is_empty(){"08:00".into()}else{v} },
             quiet_off: !get("quiet_mode").starts_with("Своя"),
             quiet_volume: parse_volume(&get("quiet_volume")).unwrap_or(2),
+            silence_mode: if get("silence_mode").to_lowercase().contains("яркост") {
+                SilenceMode::Brightness
+            } else { SilenceMode::QuietHours },
+            // range-настройка приходит числом, но принимаем и строку.
+            brightness_threshold: m.get("brightness_threshold")
+                .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))
+                .map(|v| v.round().clamp(0.0, 100.0) as u8)
+                .unwrap_or(10),
         }
     }
     fn agent_text(&self, user_text: &str) -> String {
@@ -166,6 +184,90 @@ fn local_minutes() -> u16 {
             tm_wday:0, tm_yday:0, tm_isdst:0, tm_gmtoff:0, tm_zone: std::ptr::null() };
         if localtime_r(&t, &mut tm).is_null() { return 12 * 60; }
         (tm.tm_hour as u16) * 60 + tm.tm_min as u16
+    }
+}
+
+
+// ---------- яркость часов Мини 2 ----------
+// Контракт плагинов освещённость не отдаёт, но Rust-плагин бежит от
+// root и читает железо напрямую, как clock-fx и график света: сегменты
+// /sys/class/leds/mini2:white:clock*/brightness, максимум raw/max по
+// горящим сегментам — системная автояркость ядра по датчику света, %.
+// В комнате светло (день или горит свет) — процент выше, ночью ниже.
+const LED_DIR: &str = "/sys/class/leds";
+
+fn brightness_percent_in(dir: &std::path::Path) -> Option<u8> {
+    let mut found = false;
+    let mut best = 0.0f64;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("mini2:white:clock") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(entry.path().join("brightness")) else { continue };
+        let Ok(raw) = raw.trim().parse::<f64>() else { continue };
+        let max = std::fs::read_to_string(entry.path().join("max_brightness"))
+            .ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|m| *m > 0.0).unwrap_or(255.0);
+        found = true;
+        best = best.max(raw / max * 100.0);
+    }
+    // Сегменты есть, но все погашены — честные 0%, а не «нет данных».
+    found.then_some(best.round().clamp(0.0, 100.0) as u8)
+}
+
+fn clock_brightness_percent() -> Option<u8> {
+    brightness_percent_in(std::path::Path::new(LED_DIR))
+}
+
+/// Озвучивать ли объявление при текущей яркости. Порог 0 — выключено.
+/// Яркость не читается (нет часов Мини 2) — не блокируем: молча
+/// потерять все объявления хуже, чем сказать лишнее.
+fn brightness_allows(current: Option<u8>, threshold: u8) -> bool {
+    threshold == 0 || current.map_or(true, |c| c > threshold)
+}
+
+fn brightness_text(current: Option<u8>, threshold: u8, mode: SilenceMode) -> String {
+    if mode == SilenceMode::QuietHours {
+        return match current {
+            Some(c) => format!("Яркость часов сейчас {c}%, но режим молчания — по тихим часам, порог яркости не работает."),
+            None => "Яркость часов не читается; режим молчания — по тихим часам.".into(),
+        };
+    }
+    match (current, threshold) {
+        (Some(c), 0) => format!("Яркость часов сейчас {c}%, порог выключен — объявления озвучиваются."),
+        (Some(c), t) if c > t => format!("Яркость часов сейчас {c}%, порог {t}% — объявления озвучиваются."),
+        (Some(c), t) => format!("Яркость часов сейчас {c}%, порог {t}% — объявления молчат, темно."),
+        (None, _) => "Яркость часов не читается — объявления по яркости не блокируются.".into(),
+    }
+}
+
+/// Решение по объявлению: (молчать ли, громкость). Работает только
+/// выбранный режим: тихие часы ИЛИ яркость, не оба сразу. В режиме
+/// яркости тихие часы и их громкость не применяются — обычная.
+fn announce_decision(st: &Settings, now_mins: u16, brightness: Option<u8>)
+    -> (Option<String>, Option<u8>) {
+    match st.silence_mode {
+        SilenceMode::QuietHours => {
+            let quiet = match (parse_hm(&st.quiet_start), parse_hm(&st.quiet_end)) {
+                (Some(a), Some(b)) => in_quiet(now_mins, a, b),
+                _ => false,
+            };
+            if quiet && st.quiet_off {
+                (Some(format!("quiet hours {}-{}", st.quiet_start, st.quiet_end)), None)
+            } else if quiet {
+                (None, Some(st.quiet_volume))
+            } else {
+                (None, st.announce_volume)
+            }
+        }
+        SilenceMode::Brightness => {
+            if brightness_allows(brightness, st.brightness_threshold) {
+                (None, st.announce_volume)
+            } else {
+                (Some(format!("brightness {}% <= threshold {}%",
+                    brightness.unwrap_or(0), st.brightness_threshold)), None)
+            }
+        }
     }
 }
 
@@ -303,7 +405,13 @@ impl MusePlugin {
     fn panel_action(&self, params: Value) -> Response<'_> {
         let muse = self.muse.clone();
         let host = self.host.clone();
+        let settings = self.settings.lock().unwrap().clone();
         Box::pin(async move {
+            if params["action"].as_str() == Some("brightness") {
+                return Ok(json!({"message": brightness_text(
+                    clock_brightness_percent(), settings.brightness_threshold,
+                    settings.silence_mode)}));
+            }
             // Объявление голосом: dialog.start ядра (0.11.9+, право
             // dialog.start и согласие владельца в панели).
             if params["action"].as_str() == Some("announce") {
@@ -491,15 +599,13 @@ async fn main() -> std::io::Result<()> {
         tokio::spawn(async move {
             while let Ok(text) = announce_rx.recv() {
                 let st = task_settings.lock().unwrap().clone();
-                let quiet = match (parse_hm(&st.quiet_start), parse_hm(&st.quiet_end)) {
-                    (Some(a), Some(b)) => in_quiet(local_minutes(), a, b),
-                    _ => false,
-                };
-                if quiet && st.quiet_off {
-                    eprintln!("[muse] announce skipped: quiet hours {}-{}", st.quiet_start, st.quiet_end);
+                let brightness = clock_brightness_percent();
+                let (blocked, volume) =
+                    announce_decision(&st, local_minutes(), brightness);
+                if let Some(reason) = blocked {
+                    eprintln!("[muse] announce skipped: {reason}");
                     continue;
                 }
-                let volume = if quiet { Some(st.quiet_volume) } else { st.announce_volume };
                 let (method, params, timeout) = match volume {
                     Some(v) => ("dialog.announce",
                         json!({ "text": text, "volume": v, "respect_night": false }), 45),
@@ -507,7 +613,7 @@ async fn main() -> std::io::Result<()> {
                 };
                 match announce_host.call(method, params, Duration::from_secs(timeout)).await {
                     Ok(reply) if reply["ok"].as_bool() == Some(true) || reply.as_bool() == Some(true) => {
-                        eprintln!("[muse] announce {method} ok volume={volume:?} quiet={quiet}")
+                        eprintln!("[muse] announce {method} ok volume={volume:?} mode={:?} brightness={brightness:?}", st.silence_mode)
                     }
                     Ok(reply) => eprintln!(
                         "[muse] announce {method} refused: {}",
@@ -629,4 +735,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn brightness_silence_mode_switch() {
+        // Выше порога озвучиваем, на пороге и ниже молчим.
+        assert!(brightness_allows(Some(11), 10));
+        assert!(!brightness_allows(Some(10), 10));
+        assert!(!brightness_allows(Some(3), 10));
+        assert!(brightness_allows(Some(0), 0));
+        assert!(brightness_allows(None, 10));
+        assert!(brightness_text(Some(10), 10, SilenceMode::Brightness).contains("молчат"));
+        assert!(brightness_text(Some(40), 10, SilenceMode::Brightness).contains("озвучиваются"));
+
+        // Дефолт прежний — тихие часы; переключатель на яркость.
+        assert_eq!(Settings::default().silence_mode, SilenceMode::QuietHours);
+        assert_eq!(Settings::default().brightness_threshold, 10);
+        let mut m = Map::new();
+        m.insert("silence_mode".into(), json!("По яркости часов"));
+        m.insert("brightness_threshold".into(), json!(15));
+        let st = Settings::from_map(&m);
+        assert_eq!(st.silence_mode, SilenceMode::Brightness);
+        assert_eq!(st.brightness_threshold, 15);
+
+        // Либо-либо: в режиме яркости тихие часы (23:30) не блокируют
+        // при свете и не дают тихую громкость; в темноте молчим и днём.
+        let bright = Settings { silence_mode: SilenceMode::Brightness,
+            announce_volume: None, ..Settings::default() };
+        assert_eq!(announce_decision(&bright, 23 * 60 + 30, Some(40)), (None, None));
+        assert!(announce_decision(&bright, 12 * 60, Some(5)).0.is_some());
+        // В режиме тихих часов яркость не блокирует днём, ночью — тихо.
+        let quiet = Settings::default();
+        assert_eq!(announce_decision(&quiet, 12 * 60, Some(0)), (None, None));
+        assert!(announce_decision(&quiet, 23 * 60 + 30, Some(90)).0.is_some());
+        // Своя громкость в тихие часы сохранена.
+        let own = Settings { quiet_off: false, quiet_volume: 2, ..Settings::default() };
+        assert_eq!(announce_decision(&own, 23 * 60 + 30, Some(0)), (None, Some(2)));
+    }
+
+    #[test]
+    fn brightness_reads_clock_leds() {
+        let dir = std::env::temp_dir().join(format!("muse-led-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (seg, raw, max) in [("mini2:white:clockB1", "25", "255"),
+                                ("mini2:white:clockPLUS1", "10", "100"),
+                                ("other:led", "255", "255")] {
+            std::fs::create_dir_all(dir.join(seg)).unwrap();
+            std::fs::write(dir.join(seg).join("brightness"), raw).unwrap();
+            std::fs::write(dir.join(seg).join("max_brightness"), max).unwrap();
+        }
+        assert_eq!(brightness_percent_in(&dir), Some(10));
+        std::fs::write(dir.join("mini2:white:clockB1/brightness"), "0").unwrap();
+        std::fs::write(dir.join("mini2:white:clockPLUS1/brightness"), "0").unwrap();
+        assert_eq!(brightness_percent_in(&dir), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(brightness_percent_in(&dir), None);
+    }
 }
