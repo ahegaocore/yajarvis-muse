@@ -1,6 +1,6 @@
 # Muse
 
-**Плагин сообщества [YaJarvis](https://github.com/newfpv/YaJarvis)** · Rust · v1.3.3
+**Плагин сообщества [YaJarvis](https://github.com/newfpv/YaJarvis)** · Rust · v1.3.4
 
 Muse — текстовая модель для режима **«Свой пайплайн (STT → LLM → TTS)»**:
 ваш агент Muse (модель **Muse Spark 1.3**) думает, отвечает и выполняет
