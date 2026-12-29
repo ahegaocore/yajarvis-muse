@@ -96,11 +96,22 @@ struct Settings {
     brevity: String,
     /// Объявления по метке [announce] от агента (по умолчанию вкл).
     announce: bool,
+    /// Громкость объявлений 1–10; None — как у колонки (dialog.start,
+    /// колонка слушает ответ). Явная громкость — dialog.announce
+    /// (ядро не даёт громкость в dialog.start), ответ не слушается.
+    announce_volume: Option<u8>,
+    quiet_start: String,
+    quiet_end: String,
+    /// В тихие часы: true — выключены, false — своя громкость.
+    quiet_off: bool,
+    quiet_volume: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { chat: String::new(), brevity: String::new(), announce: true }
+        Settings { chat: String::new(), brevity: String::new(), announce: true,
+            announce_volume: None, quiet_start: "23:00".into(), quiet_end: "08:00".into(),
+            quiet_off: true, quiet_volume: 2 }
     }
 }
 
@@ -111,6 +122,11 @@ impl Settings {
             chat: get("chat"),
             brevity: get("brevity"),
             announce: !get("announce").starts_with("Выключено"),
+            announce_volume: parse_volume(&get("announce_volume")),
+            quiet_start: { let v=get("quiet_start"); if v.is_empty(){"23:00".into()}else{v} },
+            quiet_end: { let v=get("quiet_end"); if v.is_empty(){"08:00".into()}else{v} },
+            quiet_off: !get("quiet_mode").starts_with("Своя"),
+            quiet_volume: parse_volume(&get("quiet_volume")).unwrap_or(2),
         }
     }
     fn agent_text(&self, user_text: &str) -> String {
@@ -122,6 +138,34 @@ impl Settings {
             AGENT_SPEED_PREFIX
         };
         format!("{prefix}{user_text}")
+    }
+}
+
+fn parse_volume(s: &str) -> Option<u8> {
+    s.trim().parse::<u8>().ok().filter(|v| (1..=10).contains(v))
+}
+fn parse_hm(s: &str) -> Option<u16> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+fn in_quiet(now: u16, start: u16, end: u16) -> bool {
+    if start == end { return false; }
+    if start < end { now >= start && now < end } else { now >= start || now < end }
+}
+fn local_minutes() -> u16 {
+    // Локальное время колонки через libc localtime_r, без крейтов.
+    #[repr(C)]
+    struct Tm { tm_sec: i32, tm_min: i32, tm_hour: i32, tm_mday: i32, tm_mon: i32,
+        tm_year: i32, tm_wday: i32, tm_yday: i32, tm_isdst: i32,
+        tm_gmtoff: i64, tm_zone: *const u8 }
+    unsafe extern "C" { fn time(t: *mut i64) -> i64; fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm; }
+    unsafe {
+        let mut t: i64 = 0; time(&mut t);
+        let mut tm = Tm { tm_sec:0, tm_min:0, tm_hour:0, tm_mday:0, tm_mon:0, tm_year:0,
+            tm_wday:0, tm_yday:0, tm_isdst:0, tm_gmtoff:0, tm_zone: std::ptr::null() };
+        if localtime_r(&t, &mut tm).is_null() { return 12 * 60; }
+        (tm.tm_hour as u16) * 60 + tm.tm_min as u16
     }
 }
 
@@ -442,32 +486,51 @@ async fn main() -> std::io::Result<()> {
         let (announce_tx, announce_rx) = mpsc::channel::<String>();
         muse.set_announce_sink(announce_tx, announce_flag.clone());
         let announce_host = host.clone();
+        let shared_settings = Arc::new(Mutex::new(Settings::from_map(&init.settings)));
+        let task_settings = shared_settings.clone();
         tokio::spawn(async move {
             while let Ok(text) = announce_rx.recv() {
-                match announce_host
-                    .call("dialog.start", json!({ "text": text }), Duration::from_secs(10))
-                    .await
-                {
-                    Ok(reply) if reply["ok"].as_bool() == Some(true) => {
-                        eprintln!("[muse] announce dialog.start ok")
+                let st = task_settings.lock().unwrap().clone();
+                let quiet = match (parse_hm(&st.quiet_start), parse_hm(&st.quiet_end)) {
+                    (Some(a), Some(b)) => in_quiet(local_minutes(), a, b),
+                    _ => false,
+                };
+                if quiet && st.quiet_off {
+                    eprintln!("[muse] announce skipped: quiet hours {}-{}", st.quiet_start, st.quiet_end);
+                    continue;
+                }
+                let volume = if quiet { Some(st.quiet_volume) } else { st.announce_volume };
+                let (method, params, timeout) = match volume {
+                    Some(v) => ("dialog.announce",
+                        json!({ "text": text, "volume": v, "respect_night": false }), 45),
+                    None => ("dialog.start", json!({ "text": text }), 10),
+                };
+                match announce_host.call(method, params, Duration::from_secs(timeout)).await {
+                    Ok(reply) if reply["ok"].as_bool() == Some(true) || reply.as_bool() == Some(true) => {
+                        eprintln!("[muse] announce {method} ok volume={volume:?} quiet={quiet}")
                     }
                     Ok(reply) => eprintln!(
-                        "[muse] announce dialog.start refused: {}",
+                        "[muse] announce {method} refused: {}",
                         reply["reason"].as_str().unwrap_or("ядро отказало")
                     ),
-                    Err(e) => eprintln!("[muse] announce dialog.start failed: {e}"),
+                    Err(e) => eprintln!("[muse] announce {method} failed: {e}"),
                 }
             }
         });
         // Постоянный коннект к Muse: подключаемся заранее и держим живым,
         // чтобы вопрос не ждал подключение. Отдельный поток: клиент блокирующий.
         let keeper = muse.clone();
+        let keeper_announce = announce_flag.clone();
         std::thread::spawn(move || loop {
             keeper.keepalive_blocking();
-            std::thread::sleep(Duration::from_secs(45));
+            // Объявления по метке: история чата опрашивается в
+            // keepalive, поэтому при включённом announce тик чаще —
+            // задержка ~3 с вместо ~10+ с. Выключен — прежние 10 с.
+            let secs = if keeper_announce.load(Ordering::Relaxed) { 3 } else { 10 };
+            std::thread::sleep(Duration::from_secs(secs));
         });
         Ok(Box::new(MusePlugin {
-            settings: Arc::new(Mutex::new(Settings::from_map(&init.settings))),
+            settings: shared_settings,
             muse,
             host,
             announce_flag,

@@ -108,6 +108,7 @@ pub struct Muse {
     announce_tx: Mutex<Option<mpsc::Sender<String>>>,
     announce_enabled: Arc<AtomicBool>,
     announced: Mutex<HashSet<String>>,
+    announce_baseline_done: AtomicBool,
 }
 
 /// Метка объявления в начале сообщения ассистента: `[announce] текст`.
@@ -163,6 +164,7 @@ impl Muse {
             announce_tx: Mutex::new(None),
             announce_enabled: Arc::new(AtomicBool::new(true)),
             announced: Mutex::new(announced),
+            announce_baseline_done: AtomicBool::new(false),
         }
     }
 
@@ -177,12 +179,37 @@ impl Muse {
         self.announce_enabled.clone()
     }
 
-    /// Перехват меток [announce] из событий подписки (keepalive и ask).
     fn scan_announce(&self, events: &[Value]) {
+        self.emit_announces(announce_candidates(events), true);
+    }
+
+    /// Подписка в фоне не доставляет сообщения чата (живой тест 1.3.1:
+    /// только model_lock/agent.status), поэтому keepalive опрашивает
+    /// историю выбранного чата. Первый опрос — базовая линия: старые
+    /// метки помечаются виденными и не произносятся.
+    fn scan_announce_history(&self, client: &mut LiveClient) {
+        if !self.announce_enabled.load(Ordering::Relaxed) { return; }
+        let Some(chat_id) = self.chat_id() else { return };
+        let messages = match client.history(&chat_id, 10) {
+            Ok(m) => m,
+            Err(e) => { eprintln!("[muse] announce history failed kind={}", e.kind); return; }
+        };
+        let baseline = !self.announce_baseline_done.swap(true, Ordering::Relaxed);
+        let candidates: Vec<(String,String)> = messages.iter()
+            .filter(|m| m.role=="assistant" && !m.is_streaming)
+            .filter_map(|m| parse_announce(&m.text).map(|t| (m.message_id.clone().unwrap_or_else(|| format!("text:{}", m.text)), t)))
+            .collect();
+        if baseline && !candidates.is_empty() {
+            eprintln!("[muse] announce baseline: {} old marker(s) skipped", candidates.len());
+        }
+        self.emit_announces(candidates, !baseline);
+    }
+
+    fn emit_announces(&self, candidates: Vec<(String,String)>, speak: bool) {
         if !self.announce_enabled.load(Ordering::Relaxed) {
             return;
         }
-        for (id, text) in announce_candidates(events) {
+        for (id, text) in candidates {
             {
                 let mut seen = self.announced.lock().unwrap();
                 if !seen.insert(id.clone()) {
@@ -193,6 +220,7 @@ impl Muse {
                 *seen = keep.iter().cloned().collect();
                 save_state(&self.state_path(), |v| v["announced_ids"] = json!(keep));
             }
+            if !speak { continue; }
             eprintln!("[muse] announce marker chars={}", text.len());
             if let Some(tx) = self.announce_tx.lock().unwrap().as_ref() {
                 if tx.send(text).is_err() {
@@ -459,6 +487,7 @@ impl Muse {
                 match client.poll_thread_events(300) {
                     Ok((events, _)) => {
                         self.scan_announce(&events);
+                        self.scan_announce_history(client);
                         if !events.is_empty() {
                             let names: Vec<&str> =
                                 events.iter().filter_map(|e| e["event"].as_str()).collect();
