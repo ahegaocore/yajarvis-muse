@@ -48,13 +48,15 @@ jobs:
             rm -rf "dist/$arch" "jarvis-plugin-$arch.zip"
             mkdir -p "dist/$arch"
             cp "target/$target/release/$BIN" "dist/$arch/$BIN"
-            bash scripts/build-rhvoice.sh "$target" "dist/$arch/rhvoice-tts"
             jq --arg a "$arch" '.arch = $a' plugin.json > "dist/$arch/plugin.json"
             jq -e --arg a "$arch" '.kind == "rust" and .api == 2 and .arch == $a' "dist/$arch/plugin.json" >/dev/null
             (cd "dist/$arch" && zip -r "../../jarvis-plugin-$arch.zip" .)
           }
           pack aarch64-unknown-linux-musl arm64
           pack armv7-unknown-linux-musleabihf armv7
+      - name: Checksums
+        if: steps.tag.outputs.create == 'true'
+        run: sha256sum jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip > SHA256SUMS
       - name: Set repository topics
         continue-on-error: true
         env:
@@ -67,5 +69,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ steps.tag.outputs.tag }}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip \
+          gh release create "${{ steps.tag.outputs.tag }}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip SHA256SUMS \
             --title "${{ steps.tag.outputs.tag }}" --generate-notes

@@ -1,9 +1,9 @@
 [package]
 name = "muse"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 license = "MIT"
-description = "YaJarvis llm+tts plugin for the custom pipeline: Muse agent as the text model, local RHVoice Irina"
+description = "YaJarvis llm plugin for the custom pipeline: Muse agent as the text model"
 
 [dependencies]
 jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", features = ["process"] }
@@ -14,10 +14,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # (trimmed to the modules this plugin reaches; see crates/README.md).
 muse-spike = { path = "crates/muse-spike" }
 muse-auth = { path = "crates/muse-auth" }
-ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
-# Скачивание данных голоса RHVoice при первом запуске (tar.gz с GitHub).
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-tar = { version = "0.4", default-features = false }
 
 [profile.release]
 opt-level = "z"

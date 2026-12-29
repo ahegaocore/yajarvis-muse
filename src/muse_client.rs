@@ -388,7 +388,7 @@ impl Muse {
     /// Как ask_blocking, но с потолком ожидания (llm.chat ядра — 30 с)
     /// и необязательным названием чата из настройки плагина: если задано
     /// и отличается от выбранного кнопкой, чат ищется по названию.
-    pub fn ask_blocking_capped(&self, text: &str, cap: Duration, chat_setting: &str, sentence_stream: bool) -> String {
+    pub fn ask_blocking_capped(&self, text: &str, cap: Duration, chat_setting: &str) -> String {
         let started = Instant::now();
         let Some(cookie) = read_json(&self.session_path())
             .and_then(|v| v["hatch_sess"].as_str().map(str::to_string))
@@ -450,7 +450,7 @@ impl Muse {
                 }
             }
             let client = guard.as_mut().unwrap();
-            match ask_once(client, &chat_id, text, &state_path, started, cap, sentence_stream) {
+            match ask_once(client, &chat_id, text, &state_path, started, cap) {
                 Ok(answer) => return answer,
                 Err(e) => {
                     eprintln!(
@@ -760,7 +760,6 @@ fn ask_once(
     state_path: &Path,
     started: Instant,
     cap: Duration,
-    sentence_stream: bool,
 ) -> Result<String, SpikeError> {
     // Подписка на наш чат (route = session_id), старые события сбросить.
     // Свежий draft-чат сервер ещё не знает: resubscribe падает protocol,
@@ -857,7 +856,7 @@ fn ask_once(
             if collector.text.trim().is_empty() && collector.final_text.is_none() {
                 return Ok("Muse не успел ответить вовремя, задача продолжается в чате. Спросите ещё раз чуть позже.".into());
             }
-            if sentence_stream {
+            {
                 if let Some(answer) = collector.complete_sentences_answer() {
                     eprintln!(
                         "[muse] muse cap: complete sentences={} first_sentence_ms={:?}",
