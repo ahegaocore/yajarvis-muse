@@ -1,4 +1,4 @@
-//! Плагин «Muse» для YaJarvis 1.3.0: провайдер текстовой модели (llm)
+//! Плагин «Muse» для YaJarvis 1.3.1: провайдер текстовой модели (llm)
 //! для режима «Свой пайплайн STT→LLM→TTS»:
 //! описание «текстовая модель для Своего пайплайна,
 //! выберите на шаге 2», действия «Как включить… / Проверить… / Выбрать…»,
@@ -21,11 +21,16 @@
 //! Объявление голосом: действие «Объявить текст голосом» в карточке
 //! плагина зовёт host dialog.start (право dialog.start, согласие
 //! владельца «Начинать голосовой диалог» в панели, YaJarvis 0.11.9+):
-//! колонка произносит заданный текст и слушает ответ.
+//! колонка произносит заданный текст и слушает ответ. То же умеет
+//! любой агент Muse: сообщение ассистента в выбранном чате,
+//! начинающееся с метки `[announce] `, плагин перехватывает из
+//! подписки и объявляет (настройка «Объявления по метке», дедуп
+//! по message_id).
 
 
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 mod muse_client;
@@ -44,12 +49,59 @@ const AGENT_DETAILED_PREFIX: &str = "[Голосовой запрос. Можн�
 /// Потолок llm.chat: ядро ждёт 30 с, оставляем запас на дорогу.
 const LLM_CAP: Duration = Duration::from_secs(27);
 
-#[derive(Clone, Default)]
+/// Остатки RHVoice прежних версий (до 1.3.0 озвучка жила внутри muse):
+/// данные языка/голоса и копия helper в data-папке. С 1.3.0 RHVoice —
+/// отдельный плагин со своей data-папкой, здесь это мёртвый груз
+/// (~18 МБ). Удаляем только эти известные пути; сессию
+/// (muse-session.json), состояние и настройки не трогаем.
+const LEGACY_RHVOICE_PATHS: [&str; 3] = ["rhvoice-data", "rhvoice-tts-helper", "rhvoice-tts"];
+
+fn path_size(path: &std::path::Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return meta.len();
+    }
+    std::fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|e| path_size(&e.path())).sum())
+        .unwrap_or(0)
+}
+
+fn cleanup_legacy_rhvoice(data_dir: &std::path::Path) -> u64 {
+    let mut freed = 0u64;
+    for name in LEGACY_RHVOICE_PATHS {
+        let path = data_dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let size = path_size(&path);
+        let removed = if meta.is_dir() && !meta.file_type().is_symlink() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => freed += size,
+            Err(e) => eprintln!("[muse] legacy rhvoice cleanup {name}: {e}"),
+        }
+    }
+    if freed > 0 {
+        eprintln!("[muse] legacy rhvoice data removed, freed {} bytes", freed);
+    }
+    freed
+}
+
+#[derive(Clone)]
 struct Settings {
     /// Название чата Muse из настройки (пусто — выбранный кнопкой/«Колонка»).
     chat: String,
     /// Краткость ответов: brief | normal | detailed.
     brevity: String,
+    /// Объявления по метке [announce] от агента (по умолчанию вкл).
+    announce: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { chat: String::new(), brevity: String::new(), announce: true }
+    }
 }
 
 impl Settings {
@@ -58,6 +110,7 @@ impl Settings {
         Settings {
             chat: get("chat"),
             brevity: get("brevity"),
+            announce: !get("announce").starts_with("Выключено"),
         }
     }
     fn agent_text(&self, user_text: &str) -> String {
@@ -77,6 +130,7 @@ struct MusePlugin {
     muse: Arc<Muse>,
     /// Обратные вызовы в ядро (dialog.start для объявлений).
     host: process::HostLink,
+    announce_flag: Arc<AtomicBool>,
 }
 
 /// Последняя фраза пользователя из messages ядра
@@ -347,7 +401,9 @@ fn chat_action(muse: &Muse, step: &str, value: &str) -> Value {
 
 impl Plugin for MusePlugin {
     fn configure(&self, settings: Map<String, Value>) {
-        *self.settings.lock().unwrap() = Settings::from_map(&settings);
+        let settings = Settings::from_map(&settings);
+        self.announce_flag.store(settings.announce, Ordering::Relaxed);
+        *self.settings.lock().unwrap() = settings;
         eprintln!("[muse] configure");
     }
 
@@ -374,7 +430,35 @@ async fn main() -> std::io::Result<()> {
     process::serve_rpc(|init, host| {
         // Рабочая директория плагина = его data (сохраняется при обновлениях).
         let data_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        cleanup_legacy_rhvoice(&data_dir);
         let muse = Arc::new(Muse::new(data_dir.clone()));
+        let announce_flag = muse.announce_flag();
+        announce_flag.store(
+            Settings::from_map(&init.settings).announce,
+            Ordering::Relaxed,
+        );
+        // Объявления по метке [announce]: muse_client шлёт текст в канал,
+        // здесь зовём host dialog.start (async), как кнопка в карточке.
+        let (announce_tx, announce_rx) = mpsc::channel::<String>();
+        muse.set_announce_sink(announce_tx, announce_flag.clone());
+        let announce_host = host.clone();
+        tokio::spawn(async move {
+            while let Ok(text) = announce_rx.recv() {
+                match announce_host
+                    .call("dialog.start", json!({ "text": text }), Duration::from_secs(10))
+                    .await
+                {
+                    Ok(reply) if reply["ok"].as_bool() == Some(true) => {
+                        eprintln!("[muse] announce dialog.start ok")
+                    }
+                    Ok(reply) => eprintln!(
+                        "[muse] announce dialog.start refused: {}",
+                        reply["reason"].as_str().unwrap_or("ядро отказало")
+                    ),
+                    Err(e) => eprintln!("[muse] announce dialog.start failed: {e}"),
+                }
+            }
+        });
         // Постоянный коннект к Muse: подключаемся заранее и держим живым,
         // чтобы вопрос не ждал подключение. Отдельный поток: клиент блокирующий.
         let keeper = muse.clone();
@@ -386,6 +470,7 @@ async fn main() -> std::io::Result<()> {
             settings: Arc::new(Mutex::new(Settings::from_map(&init.settings))),
             muse,
             host,
+            announce_flag,
         }))
     })
     .await
@@ -435,7 +520,7 @@ mod tests {
         }
         let brief = Settings::default();
         assert!(brief.agent_text("Какая погода?").ends_with("Какая погода?"));
-        let detailed = Settings { chat: String::new(), brevity: "Подробно".into() };
+        let detailed = Settings { brevity: "Подробно".into(), ..Settings::default() };
         assert!(detailed.agent_text("x").starts_with("[Голосовой запрос. Можно подробнее"));
     }
 
@@ -457,4 +542,28 @@ mod tests {
         }
         assert!(HOWTO.chars().count() <= 500, "message панели <= 500 знаков");
     }
+    #[test]
+    fn legacy_rhvoice_cleanup_keeps_session_and_settings() {
+        let dir = std::env::temp_dir().join(format!("muse-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rhvoice-data/voices/irina/24000")).unwrap();
+        std::fs::create_dir_all(dir.join("rhvoice-data/languages/Russian")).unwrap();
+        std::fs::write(dir.join("rhvoice-data/voices/irina/24000/voice.data"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("rhvoice-data/languages/Russian/language.info"), b"x").unwrap();
+        std::fs::write(dir.join("rhvoice-tts-helper"), vec![0u8; 500]).unwrap();
+        std::fs::write(dir.join("rhvoice-tts"), vec![0u8; 10]).unwrap();
+        std::fs::write(dir.join("muse-session.json"), b"{}").unwrap();
+        std::fs::write(dir.join("muse-state.json"), b"{}").unwrap();
+        let freed = cleanup_legacy_rhvoice(&dir);
+        assert!(freed >= 1511);
+        assert!(!dir.join("rhvoice-data").exists());
+        assert!(!dir.join("rhvoice-tts-helper").exists());
+        assert!(!dir.join("rhvoice-tts").exists());
+        assert!(dir.join("muse-session.json").exists());
+        assert!(dir.join("muse-state.json").exists());
+        // Повторный старт: удалять нечего, ошибок нет.
+        assert_eq!(cleanup_legacy_rhvoice(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

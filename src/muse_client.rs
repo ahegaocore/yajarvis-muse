@@ -15,7 +15,9 @@ use muse_spike::auth_transport::{new_guid, password_encryptor, HttpsAuthTranspor
 use muse_spike::{fresh_nonce, fresh_request_id, LiveClient, SendDraft, SpikeConfig, SpikeError};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const NOT_CONNECTED: &str =
@@ -101,13 +103,103 @@ pub struct Muse {
     data_dir: PathBuf,
     client: Mutex<Option<LiveClient>>,
     login: Mutex<Option<LoginDriver>>,
+    /// Объявления по метке [announce]: канал в main (host dialog.start),
+    /// переключатель настройки и дедуп по message_id (переживает рестарт).
+    announce_tx: Mutex<Option<mpsc::Sender<String>>>,
+    announce_enabled: Arc<AtomicBool>,
+    announced: Mutex<HashSet<String>>,
+}
+
+/// Метка объявления в начале сообщения ассистента: `[announce] текст`.
+/// Любой агент Muse, написавший такое сообщение в выбранный чат,
+/// заставит колонку произнести текст и слушать ответ.
+pub const ANNOUNCE_MARKER: &str = "[announce]";
+
+pub fn parse_announce(text: &str) -> Option<String> {
+    let rest = text.trim_start().strip_prefix(ANNOUNCE_MARKER)?;
+    // После метки — пробел или перевод строки, иначе это не метка.
+    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let text: String = rest.trim().chars().take(600).collect();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Из событий подписки: финальные сообщения ассистента с меткой.
+/// Только delta.message_done / message.assistant — сообщения
+/// пользователя (message.user) и дельты не считаются.
+pub fn announce_candidates(events: &[Value]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for event in events {
+        let (name, payload) = (event["event"].as_str().unwrap_or(""), &event["payload"]);
+        let text = match name {
+            "delta.message_done" => payload["content"].as_str(),
+            "message.assistant" => payload["text"].as_str().or_else(|| payload["content"].as_str()),
+            _ => None,
+        };
+        let Some(text) = text else { continue };
+        let Some(announce) = parse_announce(text) else { continue };
+        let id = event["message_id"].as_str()
+            .or_else(|| payload["message_id"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("text:{text}"));
+        out.push((id, announce));
+    }
+    out
 }
 
 type LoginDriver = NativeLogin<HttpsAuthTransport, VecEventSink>;
 
 impl Muse {
     pub fn new(data_dir: PathBuf) -> Self {
-        Muse { data_dir, client: Mutex::new(None), login: Mutex::new(None) }
+        let announced = read_json(&data_dir.join(STATE_FILE))
+            .and_then(|v| v["announced_ids"].as_array().cloned())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        Muse {
+            data_dir,
+            client: Mutex::new(None),
+            login: Mutex::new(None),
+            announce_tx: Mutex::new(None),
+            announce_enabled: Arc::new(AtomicBool::new(true)),
+            announced: Mutex::new(announced),
+        }
+    }
+
+    pub fn set_announce_sink(&self, tx: mpsc::Sender<String>, enabled: Arc<AtomicBool>) {
+        // Общий флаг с main: настройка меняется через configure.
+        self.announce_enabled.store(enabled.load(Ordering::Relaxed), Ordering::Relaxed);
+        *self.announce_tx.lock().unwrap() = Some(tx);
+        // main держит тот же Arc через announce_flag().
+    }
+
+    pub fn announce_flag(&self) -> Arc<AtomicBool> {
+        self.announce_enabled.clone()
+    }
+
+    /// Перехват меток [announce] из событий подписки (keepalive и ask).
+    fn scan_announce(&self, events: &[Value]) {
+        if !self.announce_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        for (id, text) in announce_candidates(events) {
+            {
+                let mut seen = self.announced.lock().unwrap();
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let ids: Vec<String> = seen.iter().cloned().collect();
+                let keep: Vec<String> = ids.into_iter().rev().take(50).collect();
+                *seen = keep.iter().cloned().collect();
+                save_state(&self.state_path(), |v| v["announced_ids"] = json!(keep));
+            }
+            eprintln!("[muse] announce marker chars={}", text.len());
+            if let Some(tx) = self.announce_tx.lock().unwrap().as_ref() {
+                if tx.send(text).is_err() {
+                    eprintln!("[muse] announce channel closed");
+                }
+            }
+        }
     }
 
     fn session_path(&self) -> PathBuf {
@@ -366,6 +458,7 @@ impl Muse {
             if let Some(client) = guard.as_mut() {
                 match client.poll_thread_events(300) {
                     Ok((events, _)) => {
+                        self.scan_announce(&events);
                         if !events.is_empty() {
                             let names: Vec<&str> =
                                 events.iter().filter_map(|e| e["event"].as_str()).collect();
@@ -450,7 +543,7 @@ impl Muse {
                 }
             }
             let client = guard.as_mut().unwrap();
-            match ask_once(client, &chat_id, text, &state_path, started, cap) {
+            match ask_once(self, client, &chat_id, text, &state_path, started, cap) {
                 Ok(answer) => return answer,
                 Err(e) => {
                     eprintln!(
@@ -754,6 +847,7 @@ pub fn speech_text(raw: &str) -> String {
 }
 
 fn ask_once(
+    muse: &Muse,
     client: &mut LiveClient,
     chat_id: &str,
     text: &str,
@@ -869,6 +963,7 @@ fn ask_once(
             return Ok(collector.answer());
         }
         let (events, _dropped) = client.poll_thread_events(500)?;
+        muse.scan_announce(&events);
         if !events.is_empty() {
             last_event_at = Instant::now();
             for event in &events {
@@ -1153,6 +1248,27 @@ mod tests {
         let streaming = HistoryCandidate { text: grown.text.clone(), is_streaming: true };
         assert_eq!(stability.observe(&streaming, t0 + Duration::from_secs(20)), None);
         assert_eq!(stability.observe(&grown, t0 + Duration::from_secs(25)), None);
+    }
+
+    #[test]
+    fn announce_marker_only_assistant_final() {
+        assert_eq!(parse_announce("[announce] Привет!").as_deref(), Some("Привет!"));
+        assert_eq!(parse_announce("  [announce]\nТекст").as_deref(), Some("Текст"));
+        assert_eq!(parse_announce("[announce]без пробела"), None);
+        assert_eq!(parse_announce("текст [announce] привет"), None);
+        assert_eq!(parse_announce("[announce]   "), None);
+        assert_eq!(parse_announce(&format!("[announce] {}", "я".repeat(700))).unwrap().chars().count(), 600);
+        let events = vec![
+            json!({"event": "message.user", "message_id": "u1", "payload": {"text": "[announce] от пользователя"}}),
+            json!({"event": "delta.text_append", "message_id": "a1", "payload": {"text": "[announce] дельта"}}),
+            json!({"event": "delta.message_done", "message_id": "a1", "payload": {"content": "[announce] Готово, слушаю."}}),
+            json!({"event": "message.assistant", "message_id": "a1", "payload": {"text": "[announce] Готово, слушаю."}}),
+            json!({"event": "message.assistant", "message_id": "a2", "payload": {"text": "обычный ответ"}}),
+        ];
+        let found = announce_candidates(&events);
+        // message_done и message.assistant одного id — дедуп в scan_announce.
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|(id, t)| id == "a1" && t == "Готово, слушаю."));
     }
 
     #[test]
