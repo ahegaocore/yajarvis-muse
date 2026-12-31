@@ -15,7 +15,7 @@ use muse_spike::auth_transport::{new_guid, password_encryptor, HttpsAuthTranspor
 use muse_spike::{fresh_nonce, fresh_request_id, LiveClient, SendDraft, SpikeConfig, SpikeError};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +51,70 @@ const KEEPALIVE_SUMMARY_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Потолок различных имён событий в сводке: имена приходят с сервера,
 /// карта счётчиков не должна расти безгранично.
 const KEEPALIVE_SUMMARY_MAX_NAMES: usize = 32;
+/// Обычный опрос истории ради [announce]: последние сообщения чата.
+const ANNOUNCE_HISTORY_LIMIT: u32 = 10;
+/// Повторное чтение истории после обрыва keepalive или неудачного
+/// опроса: окно шире обычного, чтобы объявление, пришедшее во время
+/// disconnect, не вытеснили из последних ANNOUNCE_HISTORY_LIMIT
+/// сообщений более новые сообщения чата до успешного перечитывания
+/// (живой лог 2026-12-31: keepalive умирал трижды, announce history
+/// failed — объявления в окне обрыва могли потеряться).
+const ANNOUNCE_HISTORY_RETRY_LIMIT: u32 = 50;
+/// Сколько id объявлений держим в дедупе. Не меньше окна повторного
+/// чтения: иначе объявление из окна, чей id вытеснили, произнеслось
+/// бы второй раз при перечитывании после reconnect.
+const ANNOUNCE_DEDUP_KEEP: usize = 100;
+
+fn announce_history_limit(retry_pending: bool) -> u32 {
+    if retry_pending {
+        ANNOUNCE_HISTORY_RETRY_LIMIT
+    } else {
+        ANNOUNCE_HISTORY_LIMIT
+    }
+}
+
+/// Дедуп объявлений по message_id в порядке произношения: вытесняются
+/// самые старые id, только что добавленный — никогда. Раньше был
+/// HashSet с обрезкой в произвольном порядке итерации: при широком
+/// окне перечитывания это могло выбросить id объявления, всё ещё
+/// видимого в истории, и оно звучало бы повторно.
+#[derive(Default)]
+struct AnnouncedIds {
+    ids: VecDeque<String>,
+}
+
+impl AnnouncedIds {
+    fn from_saved(saved: Vec<String>) -> Self {
+        let mut announced = AnnouncedIds::default();
+        for id in saved {
+            announced.insert(id);
+        }
+        announced
+    }
+
+    /// true — id новый (объявление ещё не звучало) и теперь учтён.
+    fn insert(&mut self, id: String) -> bool {
+        if self.ids.contains(&id) {
+            return false;
+        }
+        self.ids.push_back(id);
+        while self.ids.len() > ANNOUNCE_DEDUP_KEEP {
+            self.ids.pop_front();
+        }
+        true
+    }
+
+    /// Снять учёт: отправка в канал объявления не удалась, следующее
+    /// перечитывание истории должно попробовать ещё раз, а не считать
+    /// объявление уже произнесённым.
+    fn remove(&mut self, id: &str) {
+        self.ids.retain(|seen| seen != id);
+    }
+
+    fn as_vec(&self) -> Vec<String> {
+        self.ids.iter().cloned().collect()
+    }
+}
 
 #[derive(Default)]
 struct KeepaliveLog {
@@ -182,8 +246,14 @@ pub struct Muse {
     /// переключатель настройки и дедуп по message_id (переживает рестарт).
     announce_tx: Mutex<Option<mpsc::Sender<String>>>,
     announce_enabled: Arc<AtomicBool>,
-    announced: Mutex<HashSet<String>>,
+    announced: Mutex<AnnouncedIds>,
     announce_baseline_done: AtomicBool,
+    /// История ради [announce] должна быть перечитана широким окном:
+    /// опрос истории упал, keepalive умер (объявление могло прийти во
+    /// время disconnect) или объявление не ушло в канал. Снимается
+    /// только успешным чтением истории; до этого каждый reconnect и
+    /// каждый тик keepalive повторяют чтение, а не теряют объявление.
+    announce_history_pending: AtomicBool,
     /// Счётчики keepalive-событий для сводки раз в 30 мин вместо
     /// строки на каждый батч.
     keepalive_log: Mutex<KeepaliveLog>,
@@ -233,7 +303,11 @@ impl Muse {
     pub fn new(data_dir: PathBuf) -> Self {
         let announced = read_json(&data_dir.join(STATE_FILE))
             .and_then(|v| v["announced_ids"].as_array().cloned())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect::<Vec<String>>()
+            })
             .unwrap_or_default();
         Muse {
             data_dir,
@@ -241,8 +315,9 @@ impl Muse {
             login: Mutex::new(None),
             announce_tx: Mutex::new(None),
             announce_enabled: Arc::new(AtomicBool::new(true)),
-            announced: Mutex::new(announced),
+            announced: Mutex::new(AnnouncedIds::from_saved(announced)),
             announce_baseline_done: AtomicBool::new(false),
+            announce_history_pending: AtomicBool::new(false),
             keepalive_log: Mutex::new(KeepaliveLog::default()),
         }
     }
@@ -264,15 +339,32 @@ impl Muse {
 
     /// Подписка в фоне не доставляет сообщения чата (живой тест 1.3.1:
     /// только model_lock/agent.status), поэтому keepalive опрашивает
-    /// историю выбранного чата. Первый опрос — базовая линия: старые
-    /// метки помечаются виденными и не произносятся.
+    /// историю выбранного чата. Первый успешный опрос — базовая линия:
+    /// старые метки помечаются виденными и не произносятся.
+    ///
+    /// Неудачный опрос и смерть keepalive ставят announce_history_pending:
+    /// чтение повторяется широким окном на следующем тике и сразу после
+    /// reconnect (warmup_blocking), пока не удастся, — объявление из
+    /// окна обрыва не теряется. Уже произнесённые отсекает дедуп по
+    /// message_id, поэтому перечитывание повторов не даёт.
     fn scan_announce_history(&self, client: &mut LiveClient) {
         if !self.announce_enabled.load(Ordering::Relaxed) { return; }
         let Some(chat_id) = self.chat_id() else { return };
-        let messages = match client.history(&chat_id, 10) {
+        let retry_pending = self.announce_history_pending.load(Ordering::Relaxed);
+        let messages = match client.history(&chat_id, announce_history_limit(retry_pending)) {
             Ok(m) => m,
-            Err(e) => { eprintln!("[muse] announce history failed kind={}", e.kind); return; }
+            Err(e) => {
+                self.announce_history_pending.store(true, Ordering::Relaxed);
+                eprintln!(
+                    "[muse] announce history failed kind={}, will re-read after reconnect",
+                    e.kind
+                );
+                return;
+            }
         };
+        // История прочитана: долг перечитывания закрыт. Если ниже
+        // объявление не уйдёт в канал, emit_announces вернёт долг.
+        self.announce_history_pending.store(false, Ordering::Relaxed);
         let baseline = !self.announce_baseline_done.swap(true, Ordering::Relaxed);
         let candidates: Vec<(String,String)> = messages.iter()
             .filter(|m| m.role=="assistant" && !m.is_streaming)
@@ -280,6 +372,11 @@ impl Muse {
             .collect();
         if baseline && !candidates.is_empty() {
             eprintln!("[muse] announce baseline: {} old marker(s) skipped", candidates.len());
+        } else if retry_pending {
+            eprintln!(
+                "[muse] announce history re-read ok candidates={}",
+                candidates.len()
+            );
         }
         self.emit_announces(candidates, !baseline);
     }
@@ -294,17 +391,25 @@ impl Muse {
                 if !seen.insert(id.clone()) {
                     continue;
                 }
-                let ids: Vec<String> = seen.iter().cloned().collect();
-                let keep: Vec<String> = ids.into_iter().rev().take(50).collect();
-                *seen = keep.iter().cloned().collect();
+                let keep = seen.as_vec();
                 save_state(&self.state_path(), |v| v["announced_ids"] = json!(keep));
             }
             if !speak { continue; }
             eprintln!("[muse] announce marker chars={}", text.len());
-            if let Some(tx) = self.announce_tx.lock().unwrap().as_ref() {
-                if tx.send(text).is_err() {
-                    eprintln!("[muse] announce channel closed");
-                }
+            let sent = match self.announce_tx.lock().unwrap().as_ref() {
+                Some(tx) => tx.send(text).is_ok(),
+                None => false,
+            };
+            if !sent {
+                // Не помечаем произнесённым то, что не ушло в канал:
+                // снимаем id из дедупа и ставим долг перечитывания
+                // истории, следующий опрос попробует ещё раз.
+                eprintln!("[muse] announce channel closed, will retry from history");
+                let mut seen = self.announced.lock().unwrap();
+                seen.remove(&id);
+                let keep = seen.as_vec();
+                save_state(&self.state_path(), |v| v["announced_ids"] = json!(keep));
+                self.announce_history_pending.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -548,6 +653,14 @@ impl Muse {
                     }
                 }
                 eprintln!("[muse] muse warmup connected in {} ms", started.elapsed().as_millis());
+                // Сразу после (пере)подключения перечитываем историю
+                // ради [announce], не дожидаясь следующего тика
+                // keepalive: объявление, пришедшее во время обрыва или
+                // при упавшем опросе истории, произносится сейчас
+                // (широкое окно при announce_history_pending, дедуп
+                // отсекает уже произнесённые). На первом подключении
+                // это же чтение — базовая линия старых меток.
+                self.scan_announce_history(&mut client);
                 *guard = Some(client);
             }
             Err(e) => {
@@ -586,6 +699,12 @@ impl Muse {
                             eprintln!("{summary}");
                         }
                         eprintln!("[muse] muse keepalive dead kind={} stage={}, reconnect", e.kind, e.stage);
+                        // Окно обрыва: [announce] мог прийти, пока
+                        // коннекта не было. Долг перечитывания истории
+                        // широким окном — warmup ниже закроет его сразу
+                        // после reconnect, а если reconnect или чтение
+                        // упадут, долг останется до следующего тика.
+                        self.announce_history_pending.store(true, Ordering::Relaxed);
                         *guard = None;
                     }
                 }
@@ -1426,6 +1545,64 @@ mod tests {
         // message_done и message.assistant одного id — дедуп в scan_announce.
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|(id, t)| id == "a1" && t == "Готово, слушаю."));
+    }
+
+    /// Перечитывание истории после reconnect не должно повторять уже
+    /// произнесённое: дедуп вытесняет самые старые id и никогда —
+    /// только что добавленный, а окно перечитывания шире обычного.
+    #[test]
+    fn announce_dedup_evicts_oldest_and_retry_window_is_wider() {
+        assert_eq!(announce_history_limit(false), ANNOUNCE_HISTORY_LIMIT);
+        assert_eq!(announce_history_limit(true), ANNOUNCE_HISTORY_RETRY_LIMIT);
+        assert!(ANNOUNCE_HISTORY_RETRY_LIMIT > ANNOUNCE_HISTORY_LIMIT);
+        // Дедуп держит не меньше окна перечитывания, иначе объявление
+        // из окна звучало бы повторно.
+        assert!(ANNOUNCE_DEDUP_KEEP as u32 >= ANNOUNCE_HISTORY_RETRY_LIMIT);
+
+        let mut seen = AnnouncedIds::default();
+        for i in 0..ANNOUNCE_DEDUP_KEEP + 5 {
+            assert!(seen.insert(format!("id-{i}")));
+        }
+        assert_eq!(seen.as_vec().len(), ANNOUNCE_DEDUP_KEEP);
+        // Вытеснены пять самых старых, свежие на месте.
+        assert!(seen.insert("id-0".into()));
+        assert!(!seen.insert(format!("id-{}", ANNOUNCE_DEDUP_KEEP + 4)));
+        // Повтор того же id — не новый.
+        assert!(!seen.insert(format!("id-{}", ANNOUNCE_DEDUP_KEEP + 4)));
+        // Снятие учёта (канал закрыт) позволяет повторить объявление.
+        seen.remove(&format!("id-{}", ANNOUNCE_DEDUP_KEEP + 4));
+        assert!(seen.insert(format!("id-{}", ANNOUNCE_DEDUP_KEEP + 4)));
+    }
+
+    /// Объявление, не ушедшее в канал, не помечается произнесённым:
+    /// следующее перечитывание истории (pending) произнесёт его, а
+    /// успешная отправка после этого повторов не даст.
+    #[test]
+    fn announce_undelivered_is_retried_not_marked_spoken() {
+        let dir = std::env::temp_dir()
+            .join(format!("muse-announce-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let muse = Muse::new(dir.clone());
+        let candidate = vec![("a1".to_string(), "Ужин готов".to_string())];
+
+        // Канал закрыт (приёмник брошен): объявление не доставлено,
+        // долг перечитывания выставлен, id в дедуп не попал.
+        let (tx, rx) = mpsc::channel::<String>();
+        drop(rx);
+        muse.set_announce_sink(tx, Arc::new(AtomicBool::new(true)));
+        muse.emit_announces(candidate.clone(), true);
+        assert!(muse.announce_history_pending.load(Ordering::Relaxed));
+        assert!(muse.announced.lock().unwrap().as_vec().is_empty());
+
+        // Перечитывание после reconnect с живым каналом: звучит один раз.
+        let (tx, rx) = mpsc::channel::<String>();
+        muse.set_announce_sink(tx, Arc::new(AtomicBool::new(true)));
+        muse.emit_announces(candidate.clone(), true);
+        assert_eq!(rx.try_recv().as_deref(), Ok("Ужин готов"));
+        // То же объявление из широкого окна ещё раз — дедуп молчит.
+        muse.emit_announces(candidate, true);
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
