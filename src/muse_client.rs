@@ -15,7 +15,7 @@ use muse_spike::auth_transport::{new_guid, password_encryptor, HttpsAuthTranspor
 use muse_spike::{fresh_nonce, fresh_request_id, LiveClient, SendDraft, SpikeConfig, SpikeError};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,6 +42,81 @@ const HISTORY_POLL_EVERY: Duration = Duration::from_secs(5);
 /// история схватила растущий ответ («Ответ дви», 9 знаков) как финал,
 /// дельты пришли позже.
 const HISTORY_STABLE_FOR: Duration = Duration::from_secs(10);
+/// Keepalive-события подписки (model_lock/agent.status и т.п.) в лог
+/// по одному батчу не пишем: тик каждые 3 с при включённом announce
+/// забивал диагностику десятками одинаковых строк. Копим счётчики и
+/// раз в это окно пишем одну сводку (только если события были);
+/// падения и переподключения логируются сразу, как раньше.
+const KEEPALIVE_SUMMARY_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Потолок различных имён событий в сводке: имена приходят с сервера,
+/// карта счётчиков не должна расти безгранично.
+const KEEPALIVE_SUMMARY_MAX_NAMES: usize = 32;
+
+#[derive(Default)]
+struct KeepaliveLog {
+    window_start: Option<Instant>,
+    batches: u64,
+    events: u64,
+    names: BTreeMap<String, u64>,
+}
+
+impl KeepaliveLog {
+    /// Учесть один poll keepalive. Возвращает строку сводки, когда
+    /// окно истекло и в нём были события; иначе None (тишина).
+    fn observe(&mut self, event_names: &[Option<&str>], now: Instant) -> Option<String> {
+        let start = *self.window_start.get_or_insert(now);
+        if !event_names.is_empty() {
+            self.batches += 1;
+            self.events += event_names.len() as u64;
+            for name in event_names {
+                let name = name.unwrap_or("<unnamed>");
+                if !self.names.contains_key(name)
+                    && self.names.len() >= KEEPALIVE_SUMMARY_MAX_NAMES
+                {
+                    *self.names.entry("<other>".to_string()).or_default() += 1;
+                } else {
+                    *self.names.entry(name.to_string()).or_default() += 1;
+                }
+            }
+        }
+        if now.duration_since(start) >= KEEPALIVE_SUMMARY_EVERY {
+            let summary = self.take_summary();
+            self.window_start = Some(now);
+            summary
+        } else {
+            None
+        }
+    }
+
+    /// Сбросить накопленное одной строкой (перед переподключением,
+    /// чтобы счётчики не переживали смерть коннекта молча).
+    fn flush(&mut self) -> Option<String> {
+        let summary = self.take_summary();
+        self.window_start = None;
+        summary
+    }
+
+    fn take_summary(&mut self) -> Option<String> {
+        if self.events == 0 {
+            return None;
+        }
+        let names: Vec<String> = self
+            .names
+            .iter()
+            .map(|(name, count)| format!("{name}x{count}"))
+            .collect();
+        let summary = format!(
+            "[muse] muse keepalive summary batches={} events={} names=[{}]",
+            self.batches,
+            self.events,
+            names.join(", ")
+        );
+        self.batches = 0;
+        self.events = 0;
+        self.names.clear();
+        Some(summary)
+    }
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -109,6 +184,9 @@ pub struct Muse {
     announce_enabled: Arc<AtomicBool>,
     announced: Mutex<HashSet<String>>,
     announce_baseline_done: AtomicBool,
+    /// Счётчики keepalive-событий для сводки раз в 30 мин вместо
+    /// строки на каждый батч.
+    keepalive_log: Mutex<KeepaliveLog>,
 }
 
 /// Метка объявления в начале сообщения ассистента: `[announce] текст`.
@@ -165,6 +243,7 @@ impl Muse {
             announce_enabled: Arc::new(AtomicBool::new(true)),
             announced: Mutex::new(announced),
             announce_baseline_done: AtomicBool::new(false),
+            keepalive_log: Mutex::new(KeepaliveLog::default()),
         }
     }
 
@@ -488,14 +567,24 @@ impl Muse {
                     Ok((events, _)) => {
                         self.scan_announce(&events);
                         self.scan_announce_history(client);
-                        if !events.is_empty() {
-                            let names: Vec<&str> =
-                                events.iter().filter_map(|e| e["event"].as_str()).collect();
-                            eprintln!("[muse] muse keepalive events={names:?}");
+                        // Не строка на батч: счётчики + сводка раз в
+                        // 30 мин (см. KeepaliveLog).
+                        let names: Vec<Option<&str>> =
+                            events.iter().map(|e| e["event"].as_str()).collect();
+                        if let Some(summary) = self
+                            .keepalive_log
+                            .lock()
+                            .unwrap()
+                            .observe(&names, Instant::now())
+                        {
+                            eprintln!("{summary}");
                         }
                         return;
                     }
                     Err(e) => {
+                        if let Some(summary) = self.keepalive_log.lock().unwrap().flush() {
+                            eprintln!("{summary}");
+                        }
                         eprintln!("[muse] muse keepalive dead kind={} stage={}, reconnect", e.kind, e.stage);
                         *guard = None;
                     }
@@ -1142,6 +1231,45 @@ fn pick_new_assistant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keepalive_log_summarizes_instead_of_logging_every_batch() {
+        let mut log = KeepaliveLog::default();
+        let t0 = Instant::now();
+        // Батчи внутри окна — тишина, как бы много их ни было.
+        for i in 0..63 {
+            let at = t0 + Duration::from_secs(i * 3);
+            assert!(log.observe(&[Some("agent.status")], at).is_none());
+        }
+        assert!(log
+            .observe(&[Some("model_lock"), None], t0 + Duration::from_secs(200))
+            .is_none());
+        // Окно истекло — одна сводка со всеми счётчиками.
+        let summary = log
+            .observe(&[], t0 + KEEPALIVE_SUMMARY_EVERY)
+            .expect("summary after window");
+        assert!(summary.contains("batches=64"), "{summary}");
+        assert!(summary.contains("events=65"), "{summary}");
+        assert!(summary.contains("agent.statusx63"), "{summary}");
+        assert!(summary.contains("model_lockx1"), "{summary}");
+        assert!(summary.contains("<unnamed>x1"), "{summary}");
+        // Следующее пустое окно — снова тишина, сводки без событий нет.
+        assert!(log
+            .observe(&[], t0 + KEEPALIVE_SUMMARY_EVERY * 2)
+            .is_none());
+    }
+
+    #[test]
+    fn keepalive_log_flush_on_reconnect() {
+        let mut log = KeepaliveLog::default();
+        let t0 = Instant::now();
+        assert!(log.observe(&[Some("agent.status")], t0).is_none());
+        let summary = log.flush().expect("flush with pending events");
+        assert!(summary.contains("batches=1 events=1"), "{summary}");
+        // Повторный flush и flush пустого лога молчат.
+        assert!(log.flush().is_none());
+        assert!(KeepaliveLog::default().flush().is_none());
+    }
 
     #[test]
     fn speech_text_strips_markdown_and_fences() {
